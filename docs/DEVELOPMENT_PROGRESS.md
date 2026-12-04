@@ -71,6 +71,19 @@ Not verified anywhere yet, and therefore not claimed:
   the migration tool does not.
 * No batched inference; generation is batch size 1.
 
+## Content policy
+
+There is no censorship layer. `graile dataset prepare` defaults to
+`--policy open`: no topic, profanity, quality or language filtering; only empty
+documents and duplicates are removed. Credential- and PII-shaped strings are
+detected and counted in the manifest but kept, unless `--drop-secrets` or a
+stricter policy is passed. The chat template ships a neutral system message with
+no behavioural constraints, and no refusal examples are inserted anywhere.
+
+The consequence is stated plainly rather than hidden: the model reflects its
+corpus, including anything undesirable in it. That is why secret detection
+exists as an opt-in tool and why the manifest reports what it found.
+
 ## Next round
 
 1. SQLite storage (runs, metrics, conversations, memories, dataset metadata)

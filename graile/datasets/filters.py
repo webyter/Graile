@@ -1,12 +1,26 @@
 """Content filtering: quality, spam, secrets, personal data and language.
 
-These are heuristics, not a trained classifier, and they are treated as such:
-every threshold is configurable and every decision records its reason so a
-dataset manifest can show exactly what was dropped and why.
+**Graile does not censor.** The default policy is ``open``: nothing is dropped
+for what it says, which language it is in, or which words it uses. The only
+thing that can remove a document under ``open`` is being empty or shorter than
+``min_chars``.
 
-Secrets are dropped by default - a model should not memorise an API key that a
-scraper happened to collect. Personal data is *flagged* by default; dropping is
-opt-in per dataset because an email address is also ordinary text in a manual.
+Filtering exists as opt-in data hygiene, because a model trained on a corpus
+full of scraped credentials will happily memorise them:
+
+===========  ============================================================
+policy       behaviour
+===========  ============================================================
+``open``     keep everything above ``min_chars``; record, never drop, any
+             secret- or PII-shaped strings found (default)
+``standard`` drop spam and very low-quality documents; drop documents with
+             credential-shaped strings; flag personal data
+``strict``   as ``standard`` plus a higher quality bar and PII dropping
+===========  ============================================================
+
+These are heuristics, not a classifier of ideas. Every threshold is
+configurable and every decision records its reason, so a manifest shows exactly
+what was dropped and why - or that nothing was.
 """
 
 from __future__ import annotations
@@ -14,9 +28,10 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 Policy = Literal["drop", "flag", "allow"]
+ContentPolicy = Literal["open", "standard", "strict"]
 
 SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
@@ -179,27 +194,57 @@ def is_spam(text: str) -> tuple[bool, str]:
 
 
 class ContentFilter:
-    """Applies length, quality, spam, secret and PII rules to a document."""
+    """Applies a content policy to a document.
+
+    ``open`` is the default and is deliberately permissive: it performs no
+    content, topic, language or profanity judgement at all.
+    """
 
     def __init__(
         self,
-        min_chars: int = 64,
+        policy: ContentPolicy = "open",
+        *,
+        min_chars: int = 32,
         max_chars: int = 4_000_000,
-        min_quality: float = 0.25,
-        secret_policy: Policy = "drop",
-        pii_policy: Policy = "flag",
+        min_quality: float | None = None,
+        secret_policy: Policy | None = None,
+        pii_policy: Policy | None = None,
         pii_drop_threshold: int = 8,
         allowed_languages: tuple[str, ...] | None = None,
-        check_language: bool = True,
+        check_language: bool | None = None,
+        spam_check: bool | None = None,
     ) -> None:
-        self.min_chars = min_chars
-        self.max_chars = max_chars
-        self.min_quality = min_quality
-        self.secret_policy = secret_policy
-        self.pii_policy = pii_policy
-        self.pii_drop_threshold = pii_drop_threshold
+        if policy not in ("open", "standard", "strict"):
+            raise ValueError(f"unknown content policy {policy!r}")
+        self.policy: ContentPolicy = policy
+        standards = {
+            "open": dict(min_quality=0.0, secret_policy="flag", pii_policy="allow", spam=False, language=False),
+            "standard": dict(min_quality=0.25, secret_policy="drop", pii_policy="flag", spam=True, language=True),
+            "strict": dict(min_quality=0.40, secret_policy="drop", pii_policy="drop", spam=True, language=True),
+        }[policy]
+        self.min_chars = int(min_chars)
+        self.max_chars = int(max_chars)
+        self.min_quality = float(standards["min_quality"] if min_quality is None else min_quality)
+        self.secret_policy: Policy = secret_policy or standards["secret_policy"]  # type: ignore[assignment]
+        self.pii_policy: Policy = pii_policy or standards["pii_policy"]  # type: ignore[assignment]
+        self.pii_drop_threshold = int(pii_drop_threshold)
         self.allowed_languages = allowed_languages
-        self.check_language = check_language
+        self.check_language = bool(standards["language"] if check_language is None else check_language)
+        self.spam_check = bool(standards["spam"] if spam_check is None else spam_check)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "policy": self.policy,
+            "min_chars": self.min_chars,
+            "max_chars": self.max_chars,
+            "min_quality": self.min_quality,
+            "secret_policy": self.secret_policy,
+            "pii_policy": self.pii_policy,
+            "pii_drop_threshold": self.pii_drop_threshold,
+            "check_language": self.check_language,
+            "spam_check": self.spam_check,
+            "allowed_languages": self.allowed_languages,
+        }
 
     def scan_secrets(self, text: str) -> dict[str, int]:
         found: dict[str, int] = {}
@@ -225,34 +270,41 @@ class ContentFilter:
             return Decision(False, "too long", 0.0, "unknown")
 
         language = detect_language(text) if self.check_language else "unknown"
-        if self.allowed_languages and language not in self.allowed_languages and language != "unknown":
+        if (
+            self.allowed_languages
+            and language not in self.allowed_languages
+            and language != "unknown"
+        ):
             return Decision(False, f"language {language}", 0.0, language)
 
-        spam, why = is_spam(text)
-        if spam:
-            return Decision(False, why, 0.0, language)
+        if self.spam_check:
+            spam, why = is_spam(text)
+            if spam:
+                return Decision(False, why, 0.0, language)
 
         quality = quality_score(text)
-        if quality < self.min_quality:
+        if self.min_quality > 0.0 and quality < self.min_quality:
             return Decision(False, f"low quality ({quality:.2f})", quality, language)
 
+        # Scans always run (the counts are recorded in the manifest), but only
+        # a policy that says "drop" actually removes the document.
         secrets = self.scan_secrets(text)
-        if secrets and self.secret_policy == "drop":
-            return Decision(False, "contains secrets", quality, language, {"secrets": sum(secrets.values())})
         pii = self.scan_pii(text)
         pii_total = sum(pii.values())
-        if pii_total and self.pii_policy == "drop" and pii_total >= self.pii_drop_threshold:
-            return Decision(False, "personal data", quality, language, {"pii": pii_total})
 
         flags: dict[str, int] = {}
         if secrets:
             flags["secrets"] = sum(secrets.values())
         if pii_total:
             flags["pii"] = pii_total
+
+        if secrets and self.secret_policy == "drop":
+            return Decision(False, "contains credentials", quality, language, flags)
+        if pii_total and self.pii_policy == "drop" and pii_total >= self.pii_drop_threshold:
+            return Decision(False, "personal data", quality, language, flags)
+
         unicode_issues = sum(
-            1
-            for char in text[:4000]
-            if unicodedata.category(char) in ("Co", "Cs", "Cn")
+            1 for char in text[:4000] if unicodedata.category(char) in ("Co", "Cs", "Cn")
         )
         if unicode_issues:
             flags["unicode_suspicious"] = unicode_issues

@@ -136,6 +136,30 @@ graile evaluate | benchmark | generate | chat | presets
 `graile serve` and `graile dashboard` exist but currently exit with a message:
 those layers are the next round of work.
 
+## Content policy: Graile does not censor
+
+There is no topic filter, no profanity list, no refusal injection and no
+language gate in the default path.
+
+* `graile dataset prepare` defaults to `--policy open`: nothing is removed for
+  what a document says, which language it is in, or which words it uses. Only
+  empty or very short documents (under `--min-chars`, default 32) are skipped,
+  and exact/near duplicates are merged because they are redundant, not because
+  of their content.
+* Credential- and PII-shaped strings are still *detected* and reported in the
+  dataset manifest (`flagged but kept`), so you know what is in your corpus.
+  Nothing is removed unless you pass `--drop-secrets`, `--policy standard` or
+  `--policy strict`. That is data hygiene, not censorship: a model trained on
+  scraped API keys will memorise them.
+* The chat template's default system message is a neutral one-line descriptor.
+  Override it with `graile chat --system "..."` or by training your own
+  instruction data.
+* No refusal-style examples are generated or inserted anywhere. What the model
+  says is a function of the data you give it.
+
+You choose the corpus, so you choose the behaviour. If you enable the optional
+`standard`/`strict` policies, the manifest records every drop reason.
+
 ## Testing
 
 ```bash
@@ -161,7 +185,8 @@ decisions and their trade-offs.
 
 * Graile binds nothing to the network; inference and training are local.
 * Checkpoints are loaded with `weights_only=True` after SHA-256 verification.
-* The dataset filters drop credential-shaped strings by default.
+* Content filtering is opt-in and off by default (see the content policy above).
+  Secret- and PII-shaped strings are reported even when kept.
 * Generated code is never executed. There is no execution harness in this
   build; when one is added it will default to disabled.
 * Offline operation is the default and the only tested mode.

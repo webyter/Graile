@@ -300,15 +300,35 @@ def dataset_prepare(
     inputs: Optional[list[str]] = typer.Option(
         None, "--input", "-i", help="Files/directories. Defaults to datasets/raw/<name>."
     ),
-    min_quality: float = typer.Option(0.25, help="Quality threshold in [0, 1]."),
-    min_chars: int = typer.Option(64, help="Minimum document length in characters."),
+    policy: str = typer.Option(
+        "open",
+        "--policy",
+        help="open (default, no content filtering) | standard | strict",
+    ),
+    min_quality: Optional[float] = typer.Option(
+        None, "--min-quality", help="Quality floor in [0, 1]; 0 under the open policy."
+    ),
+    min_chars: int = typer.Option(
+        32, "--min-chars", help="Minimum document length (the only gate under 'open')."
+    ),
     languages: Optional[str] = typer.Option(
         None, help="Comma separated allowed languages, e.g. en,es."
+    ),
+    spam: Optional[bool] = typer.Option(
+        None, "--spam/--no-spam", help="Spam heuristic (off under the open policy)."
+    ),
+    drop_secrets: bool = typer.Option(
+        False, "--drop-secrets", help="Remove documents containing credential-shaped strings."
     ),
     dedupe_threshold: float = typer.Option(0.8, help="Near-duplicate Jaccard threshold."),
     train_ratio: float = typer.Option(0.98, help="Train split fraction."),
 ) -> None:
-    """Clean, deduplicate and split a dataset into train/val/test JSONL."""
+    """Clean, deduplicate and split a dataset into train/val/test JSONL.
+
+    Nothing is removed for its content unless you ask: the default policy is
+    ``open``. Duplicates are always removed, and credentials are reported in
+    the manifest even when they are kept.
+    """
     from graile.datasets.filters import ContentFilter
     from graile.datasets.prepare import prepare_dataset
 
@@ -320,9 +340,17 @@ def dataset_prepare(
             _fail(f"no --input given and {source_dir} does not exist")
         resolved = [source_dir]
     allowed = tuple(part.strip() for part in languages.split(",")) if languages else None
-    content_filter = ContentFilter(
-        min_chars=min_chars, min_quality=min_quality, allowed_languages=allowed
-    )
+    try:
+        content_filter = ContentFilter(
+            policy=policy,  # type: ignore[arg-type]
+            min_chars=min_chars,
+            min_quality=min_quality,
+            allowed_languages=allowed,
+            spam_check=spam,
+            secret_policy="drop" if drop_secrets else None,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
     remaining = max(0.0, 1.0 - train_ratio)
     ratios = (train_ratio, remaining / 2, remaining / 2)
     manifest = prepare_dataset(
@@ -334,10 +362,15 @@ def dataset_prepare(
     )
     _ok(
         f"prepared {name}: {manifest['kept']} documents kept, "
-        f"{manifest['duplicates']} duplicates dropped"
+        f"{manifest['duplicates']} duplicates dropped (policy: {manifest['policy']})"
     )
     drops = ", ".join(f"{key}={value}" for key, value in sorted(manifest["dropped"].items()))
     typer.echo(f"drops: {drops or 'none'}")
+    if manifest.get("flags"):
+        typer.echo(
+            "flagged but kept: "
+            + ", ".join(f"{key}={value}" for key, value in sorted(manifest["flags"].items()))
+        )
 
 
 @dataset_app.command("tokenize")
@@ -878,9 +911,15 @@ def train_continual_cmd(
     payload = load_checkpoint(paths.resolve(checkpoint))
     seq_len = (payload.get("train_config") or {}).get("seq_len", 512)
     tokenizer = _find_tokenizer((payload.get("tokenizer") or {}).get("path"))
-    new_shard = load_shard("train", dataset=new_dataset, seq_len=seq_len)
-    replay_shard = load_shard("train", dataset=replay_dataset, seq_len=seq_len)
-    val_shard = load_shard("val", dataset=replay_dataset, seq_len=seq_len)
+    new_shard = load_shard(
+        "train", dataset=new_dataset, seq_len=seq_len, expect_vocab=tokenizer.vocab_size
+    )
+    replay_shard = load_shard(
+        "train", dataset=replay_dataset, seq_len=seq_len, expect_vocab=tokenizer.vocab_size
+    )
+    val_shard = load_shard(
+        "val", dataset=replay_dataset, seq_len=seq_len, expect_vocab=tokenizer.vocab_size
+    )
     result = train_continual(
         checkpoint_path=paths.resolve(checkpoint),
         new_source=new_shard,

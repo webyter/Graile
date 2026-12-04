@@ -50,10 +50,12 @@ def _split_for(text: str, ratios: tuple[float, float, float]) -> str:
 class PrepareStats:
     name: str
     inputs: list[str]
+    policy: str = "open"
     kept: int = 0
     bytes_kept: int = 0
     duplicates: int = 0
     dropped: Counter[str] = field(default_factory=Counter)
+    flags: Counter[str] = field(default_factory=Counter)
     languages: Counter[str] = field(default_factory=Counter)
     splits: Counter[str] = field(default_factory=Counter)
     quality_sum: float = 0.0
@@ -65,10 +67,12 @@ class PrepareStats:
         return {
             "name": self.name,
             "inputs": self.inputs,
+            "policy": self.policy,
             "kept": self.kept,
             "bytes_kept": self.bytes_kept,
             "duplicates": self.duplicates,
             "dropped": dict(self.dropped),
+            "flags": dict(self.flags),
             "languages": dict(self.languages),
             "splits": dict(self.splits),
             "quality_mean": round(self.quality_sum / self.kept, 4) if self.kept else 0.0,
@@ -83,32 +87,46 @@ def prepare_dataset(
     inputs: list[str | Path],
     ratios: tuple[float, float, float] = (0.98, 0.01, 0.01),
     content_filter: ContentFilter | None = None,
+    policy: str = "open",
     dedupe_threshold: float = 0.8,
     seed: int = 1337,
     out_dir: str | Path | None = None,
     max_docs: int | None = None,
     licenses: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Clean, deduplicate and split one dataset. Returns the manifest."""
+    """Clean, deduplicate and split one dataset. Returns the manifest.
+
+    ``policy`` defaults to ``open``: content is not filtered. ``standard`` and
+    ``strict`` add opt-in data hygiene (spam, quality floor, credential
+    removal). Duplicate removal always happens - it is a redundancy measure,
+    not a judgement about the text.
+    """
     if abs(sum(ratios) - 1.0) > 1e-6:
         raise ValueError("split ratios must sum to 1")
     if not inputs:
         raise ValueError("no input files given")
 
-    content_filter = content_filter or ContentFilter()
+    content_filter = content_filter or ContentFilter(policy=policy)  # type: ignore[arg-type]
     dedupe = MinHashDeduplicator(threshold=dedupe_threshold)
     target = Path(out_dir) if out_dir else paths.processed_dir() / name
     target.mkdir(parents=True, exist_ok=True)
 
     split_paths = {split: target / f"{split}.jsonl" for split in ("train", "val", "test")}
     split_files = {split: open(path, "w", encoding="utf-8") for split, path in split_paths.items()}
-    stats = PrepareStats(name=name, inputs=[str(p) for p in inputs], created_at=time.time())
+    stats = PrepareStats(
+        name=name,
+        inputs=[str(p) for p in inputs],
+        policy=content_filter.policy,
+        created_at=time.time(),
+    )
 
     def handle(document: Document) -> None:
         decision = content_filter.evaluate(document.text)
         if not decision.keep:
             stats.dropped[decision.reason] += 1
             return
+        for flag, count in decision.flags.items():
+            stats.flags[flag] += count
         is_duplicate, similarity, original = dedupe.add(document.text, label=document.doc_id)
         if is_duplicate:
             stats.duplicates += 1
@@ -155,14 +173,7 @@ def prepare_dataset(
     manifest = stats.to_dict()
     manifest.update(
         {
-            "filters": {
-                "min_chars": content_filter.min_chars,
-                "max_chars": content_filter.max_chars,
-                "min_quality": content_filter.min_quality,
-                "secret_policy": content_filter.secret_policy,
-                "pii_policy": content_filter.pii_policy,
-                "allowed_languages": content_filter.allowed_languages,
-            },
+            "filters": content_filter.to_dict(),
             "dedupe": dedupe.stats(),
             "split_ratios": list(ratios),
             "seed": seed,

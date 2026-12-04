@@ -23,10 +23,7 @@ ROLE_TOKENS = {
     "tool": "<|tool|>",
 }
 
-DEFAULT_SYSTEM = (
-    "You are Graile, a small local language model. Answer clearly and concisely. "
-    "If you do not know something, say so."
-)
+DEFAULT_SYSTEM = "You are Graile, a local language model running on the user's machine."
 
 
 @dataclass

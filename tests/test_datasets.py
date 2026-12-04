@@ -34,14 +34,26 @@ def test_language_detection():
     assert detect_language("Привет мир") == "ru"
 
 
-def test_secrets_are_dropped():
+def test_open_policy_keeps_content_and_flags_secrets():
+    """The default policy never drops a document for what it says."""
     text = (
         "This paragraph is long enough to pass the length filter and it mentions an API key. "
         "api_key = 'abcdefghijklmnop1234567890'"
     )
     decision = ContentFilter().evaluate(text)
+    assert ContentFilter().policy == "open"
+    assert decision.keep
+    assert decision.flags.get("secrets", 0) >= 1
+
+
+def test_standard_policy_drops_credentials():
+    text = (
+        "This paragraph is long enough to pass the length filter and it mentions an API key. "
+        "api_key = 'abcdefghijklmnop1234567890'"
+    )
+    decision = ContentFilter(policy="standard").evaluate(text)
     assert not decision.keep
-    assert "secret" in decision.reason
+    assert "credential" in decision.reason
 
 
 def test_clean_text_is_kept():
@@ -55,10 +67,10 @@ def test_clean_text_is_kept():
     assert 0.0 < decision.quality <= 1.0
 
 
-def test_spam_is_rejected():
+def test_spam_is_rejected_when_the_policy_asks():
     text = "buy now click here limited time offer free crypto 100% guaranteed " * 3
-    decision = ContentFilter().evaluate(text)
-    assert not decision.keep
+    assert not ContentFilter(policy="standard").evaluate(text).keep
+    assert ContentFilter().evaluate(text).keep, "the open policy does not judge the text"
 
 
 def test_minhash_finds_near_duplicates():
