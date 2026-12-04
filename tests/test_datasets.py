@@ -125,10 +125,12 @@ def test_prepare_dataset_writes_separated_splits(tmp_path: Path):
     assert manifest["kept"] > 10
     assert manifest["split_digests"]["train"]
     train_hashes = {
-        json.loads(line)["hash"] for line in (tmp_path / "processed" / "train.jsonl").open("utf-8")
+        json.loads(line)["hash"]
+        for line in (tmp_path / "processed" / "train.jsonl").open(encoding="utf-8")
     }
     val_hashes = {
-        json.loads(line)["hash"] for line in (tmp_path / "processed" / "val.jsonl").open("utf-8")
+        json.loads(line)["hash"]
+        for line in (tmp_path / "processed" / "val.jsonl").open(encoding="utf-8")
     }
     assert train_hashes and val_hashes
     assert not (train_hashes & val_hashes)
