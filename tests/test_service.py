@@ -16,7 +16,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from graile.service.app import create_app  # noqa: E402
-from graile.service.auth import Credentials, RateLimiter, hash_password, verify_password  # noqa: E402
+from graile.service.auth import Credentials, RateLimiter, hash_password  # noqa: E402
 from graile.storage import db  # noqa: E402
 from graile.storage.store import Store  # noqa: E402
 

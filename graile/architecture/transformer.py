@@ -11,6 +11,7 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from graile.architecture.attention import CausalSelfAttention
 from graile.architecture.embeddings import TokenEmbedding
@@ -43,7 +44,7 @@ class TransformerBlock(nn.Module):
     def forward(self, x, kv_cache=None, start_pos=0, attention_mask=None):
         if self.gradient_checkpointing and self.training:
             # Checkpointing recomputes activations instead of storing them.
-            return torch.utils.checkpoint.checkpoint(
+            return checkpoint(
                 self._run,
                 x,
                 kv_cache,

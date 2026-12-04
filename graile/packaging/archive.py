@@ -213,7 +213,8 @@ def inspect_package(package: str | Path, verify: bool = True) -> dict[str, Any]:
                 data = archive.read(member)
                 if len(data) != int(entry.get("bytes", -1)):
                     raise ValueError(
-                        f"{target.name}: {member} has the wrong size; the package is incomplete"
+                        f"{target.name}: {member} failed its integrity check "
+                        "(wrong size; the package is incomplete)"
                     )
                 if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
                     raise ValueError(
