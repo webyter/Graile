@@ -39,6 +39,19 @@ jobs:
       - name: Tests
         run: pytest -q --durations=10
 
+      # Informational: records what this runner can actually do, and prints the
+      # real loss/throughput of a short training run. Nothing here fails the
+      # build; the assertions live in the suite above.
+      - name: Hardware profile and measured benchmark
+        run: |
+          graile hardware detect
+          graile hardware benchmark --quick
+
+      - name: Training metrics of the integration run
+        run: >
+          pytest tests/test_integration.py -q -s
+          --log-cli-level=info -k dataset_to_model_to_text
+
       - name: Upload artefacts on failure
         if: failure()
         uses: actions/upload-artifact@v4

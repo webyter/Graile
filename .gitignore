@@ -33,6 +33,10 @@ datasets/tokenized/*
 .env
 .env.local
 
+# Local scratch environments created by scripts/
+.graile-ci/
+.graile-test-home/
+
 # Editor / OS
 .DS_Store
 *.swp
