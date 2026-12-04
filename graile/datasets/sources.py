@@ -231,7 +231,9 @@ def fetch_source(
             f"{source.name} is {source.size_mb:.0f} MB; pass --allow-large to acknowledge"
         )
 
-    directory = Path(dest_dir) if dest_dir else paths.raw_dir()
+    # Each source gets its own directory under datasets/raw so that
+    # `graile dataset prepare <name>` finds it without any --input flag.
+    directory = Path(dest_dir) if dest_dir else paths.raw_dir() / source.name
     target = directory / Path(source.url).name
     lock = _read_lock(source.name)
     known_digest = source.sha256 or (lock or {}).get("sha256")

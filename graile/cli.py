@@ -71,14 +71,18 @@ def _find_tokenizer(explicit: Optional[str] = None) -> "object":
         if not path.exists():
             _fail(f"tokenizer not found: {path}")
         return Tokenizer.load(path)
-    candidates = sorted(
-        (paths.models_dir().glob("*/tokenizer.json")), key=lambda p: p.stat().st_mtime, reverse=True
+    candidates: list[Path] = []
+    for default in (paths.models_dir() / "tokenizer.json", paths.tokenized_dir() / "tokenizer.json"):
+        if default.exists():
+            candidates.append(default)
+    candidates.extend(
+        sorted(paths.models_dir().glob("*/tokenizer.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     )
-    root_default = paths.tokenized_dir() / "tokenizer.json"
-    if root_default.exists():
-        candidates.insert(0, root_default)
     if not candidates:
-        _fail("no tokenizer found. Run `graile tokenizer train` first.")
+        _fail(
+            "no tokenizer found. Train one with `graile tokenizer train <text> "
+            "--out models/tokenizer.json` or pass --tokenizer."
+        )
     return Tokenizer.load(candidates[0])
 
 
