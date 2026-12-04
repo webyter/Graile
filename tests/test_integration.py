@@ -207,7 +207,6 @@ def test_export_and_reimport(tmp_path: Path, tokenizer):
 @pytest.mark.slow
 def test_continual_replay_mixes_sources(tmp_path: Path, tokenizer):
     from graile.training.continual import MixedBatchSource, recommended_replay_fraction
-    from graile.training.supervised import SFTBatchSource
 
     texts_a = ["alpha beta gamma delta " * 30 for _ in range(4)]
     texts_b = ["one two three four " * 30 for _ in range(4)]

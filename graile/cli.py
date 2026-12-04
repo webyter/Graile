@@ -804,9 +804,12 @@ def train_resume_cmd(
     if not dataset_name:
         _fail("cannot determine the dataset for this run; pass --dataset")
     tokenizer = _find_tokenizer()
-    train_shard, val_shard = _build_sources(
-        dataset_name, (meta.get("train_config") or {}).get("seq_len", 512), tokenizer
-    )
+    try:
+        train_shard, val_shard = _build_sources(
+            dataset_name, (meta.get("train_config") or {}).get("seq_len", 512), tokenizer
+        )
+    except FileNotFoundError as exc:
+        _fail(str(exc))
     summary = resume_training(
         checkpoint,
         train_shard,
