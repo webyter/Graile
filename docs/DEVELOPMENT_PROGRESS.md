@@ -22,18 +22,48 @@ file: a phase is only marked done when a test or a recorded run proves it.
 ## Measured results
 
 No throughput, loss or benchmark number is written here unless it was produced
-by a run in this repository. The first CI run records training throughput in its
-log; the numbers below are updated from those logs and from local runs, and the
-source of each entry is named.
+by a run in this repository. Every entry names the source, and the machine is
+described as it reported itself.
 
-| Date | Machine | Config | Tokens/s (train) | Validation loss | Source |
-|---|---|---|---|---|---|
-| — | — | — | not recorded yet | — | awaiting the first CI run |
+Hardware, from the CI runner (`graile hardware detect`, GitHub Actions run
+`47329404036`): AMD EPYC 7763, 2 logical cores, AVX2/FMA/F16C, no AVX-512, no
+bf16, 7.7 GB RAM, CPU only, Python 3.11.18 with torch 2.4.1+cpu.
+
+| Measurement | Value | Source |
+|---|---|---|
+| fp32 matmul | 23.15 GFLOPS | `graile hardware benchmark --quick` |
+| Attention (8 heads, 128 seq, fp32) | 0.69 ms/step | same |
+| Training throughput, 1.8M-param model, batch 4 x 128 | 3,226 tokens/s | same |
+| Inference throughput, same model | 446 tokens/s | same |
+| Recommendation for `mini` on this runner | batch 4, seq 512, accum 32, fp32, ~8.6 h per 100M tokens | `recommend_training()` |
+
+Integration training run (2 layers, d_model 64, vocab 512, ctx 64, seq 32,
+micro-batch 4, lr 5e-3, warmup 3), same CI run:
+
+| Step | Train loss | Validation loss | Throughput |
+|---|---|---|---|
+| 1 | 6.2568 | — | 13,352 tok/s |
+| 10 | 4.9402 | 4.9916 | 20,505 tok/s |
+| 20 | 4.4723 | 4.9239 | 21,787 tok/s |
+| 30 | 4.5678 | 4.8772 | 21,776 tok/s |
+| 40 (resumed from the step-30 checkpoint) | 4.4160 | 4.8528 | 19,516 tok/s |
+
+The resume row is the important one: training continued from step 30 with the
+restored optimiser, scheduler, RNG and sampler state, and validation loss kept
+falling. Baseline for reference: an untrained model of this vocabulary has
+cross-entropy ln(512) = 6.24, so the loss moved from chance to roughly 128
+perplexity on a 22-document corpus. That is a pipeline proof, not a claim about
+model quality - the corpus is tiny and the point is that it learns at all.
+
+These numbers describe a 2-vCPU CI runner and a toy model. They are not
+extrapolations to the 10M `mini` preset or to your machine; run
+`graile hardware benchmark` locally for that.
 
 ## What is verified, and what is not
 
 Verified by automated tests (run in CI on Linux, CPU-only):
 
+* 72 tests pass and `ruff check` is clean on every push (workflow `CI`);
 * tokenizer round-trips including unicode, code, whitespace and special tokens;
 * causal masking (changing the future does not change the past logits);
 * SDPA and the explicit attention path agree;
