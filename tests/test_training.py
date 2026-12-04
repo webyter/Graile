@@ -34,10 +34,13 @@ def _config(**overrides) -> TrainConfig:
         seed=7,
     )
     defaults.update(overrides)
+    # Short CI runs must still satisfy the scheduler's invariants.
+    defaults["warmup_steps"] = min(int(defaults["warmup_steps"]), int(defaults["max_steps"]) - 1)
     return TrainConfig(**defaults)
 
 
 def _trainer(tiny_config, token_shard, run_dir, **overrides) -> Trainer:
+    resume_from = overrides.pop("resume_from", None)
     return Trainer(
         model=GraileLM(tiny_config),
         model_config=tiny_config,
@@ -46,6 +49,7 @@ def _trainer(tiny_config, token_shard, run_dir, **overrides) -> Trainer:
         val_source=token_shard["val"],
         run_dir=run_dir,
         device="cpu",
+        resume_from=resume_from,
     )
 
 

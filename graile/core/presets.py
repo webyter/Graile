@@ -90,12 +90,12 @@ def list_presets() -> list[str]:
     return list(PRESETS)
 
 
-def get_preset(name: str, **overrides: Any) -> ModelConfig:
+def get_preset(preset: str, **overrides: Any) -> ModelConfig:
     """Build a ModelConfig from a preset name, applying ``overrides``."""
-    key = (name or "").strip().lower()
+    key = (preset or "").strip().lower()
     key = ALIASES.get(key, key)
     if key not in PRESETS:
-        raise KeyError(f"unknown preset {name!r}; available: {', '.join(PRESETS)}")
+        raise KeyError(f"unknown preset {preset!r}; available: {', '.join(PRESETS)}")
     payload = dict(PRESETS[key])
     payload.update({k: v for k, v in overrides.items() if v is not None})
     return ModelConfig.from_dict(payload)

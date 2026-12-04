@@ -165,12 +165,27 @@ def _pick_text(record: dict[str, Any]) -> str | None:
     return best
 
 
-def _iter_text_file(path: Path, source: str) -> Iterator[Document]:
+def _iter_text_file(path: Path, source: str, split_paragraphs: bool = False) -> Iterator[Document]:
     text = path.read_text(encoding="utf-8", errors="replace")
-    chunks = _split_long(normalize_text(text))
-    for index, chunk in enumerate(chunks):
-        if chunk.strip():
-            yield Document(text=chunk, source=source, doc_id=f"{path.name}:{index}", meta={})
+    normalised = normalize_text(text)
+    if not split_paragraphs:
+        for index, chunk in enumerate(_split_long(normalised)):
+            if chunk.strip():
+                yield Document(text=chunk, source=source, doc_id=f"{path.name}:{index}", meta={})
+        return
+    # Plain text corpora are split on blank lines: one paragraph per document
+    # gives deduplication and splitting a useful granularity, and keeps a whole
+    # book from becoming a single 10 MB document.
+    index = 0
+    for block in re.split(r"\n\s*\n", normalised):
+        block = block.strip("\n")
+        if len(block.strip()) < 2:
+            continue
+        for chunk in _split_long(block):
+            yield Document(
+                text=chunk, source=source, doc_id=f"{path.name}:{index}", meta={}
+            )
+            index += 1
 
 
 def _iter_markdown(path: Path, source: str) -> Iterator[Document]:
@@ -322,7 +337,9 @@ def iter_documents(path: str | Path, source: str | None = None) -> Iterator[Docu
         yield from _iter_html(target, label)
     elif suffix == ".md":
         yield from _iter_markdown(target, label)
-    elif suffix in CODE_EXTENSIONS or suffix == ".txt":
+    elif suffix == ".txt":
+        yield from _iter_text_file(target, label, split_paragraphs=True)
+    elif suffix in CODE_EXTENSIONS:
         yield from _iter_text_file(target, label)
     else:
         log.warning("skipping unsupported file type: %s", target)
