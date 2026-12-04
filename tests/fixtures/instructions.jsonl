@@ -1,0 +1,8 @@
+{"messages": [{"role": "user", "content": "What is 2 + 3?"}, {"role": "assistant", "content": "2 + 3 = 5."}]}
+{"messages": [{"role": "user", "content": "Summarise what a tokenizer does."}, {"role": "assistant", "content": "It converts text into a sequence of integer token ids."}]}
+{"messages": [{"role": "user", "content": "Write a Python function that adds two numbers."}, {"role": "assistant", "content": "def add(a, b):\n    return a + b"}]}
+{"messages": [{"role": "user", "content": "Explain attention in one sentence."}, {"role": "assistant", "content": "Attention lets each token weigh the earlier tokens it depends on."}]}
+{"messages": [{"role": "user", "content": "Name three prime numbers."}, {"role": "assistant", "content": "2, 3, 5, 7 are the first four primes."}]}
+{"messages": [{"role": "user", "content": "What should a model say when it does not know something?"}, {"role": "assistant", "content": "It should say that it does not know, without inventing an answer."}]}
+{"messages": [{"role": "user", "content": "What is the capital of France?"}, {"role": "assistant", "content": "Paris."}]}
+{"messages": [{"role": "user", "content": "Add a docstring to this function."}, {"role": "assistant", "content": "def mean(values):\n    \"\"\"Return the arithmetic mean of a non-empty list.\"\"\"\n    return sum(values) / len(values)"}]}

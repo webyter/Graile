@@ -1,0 +1,38 @@
+# Smallest full configuration: validates the pipeline in minutes on a laptop.
+model:
+  name: graile-mini-s
+  vocab_size: 8192
+  d_model: 128
+  n_layers: 4
+  n_heads: 4
+  n_kv_heads: 2
+  d_ff: 344
+  max_seq_len: 256
+  dropout: 0.0
+  tie_embeddings: true
+
+train:
+  run_name: mini-s
+  seq_len: 256
+  micro_batch_size: 8
+  grad_accum: 2
+  max_steps: 1000
+  lr: 3.0e-3
+  min_lr_ratio: 0.1
+  warmup_steps: 50
+  weight_decay: 0.1
+  grad_clip: 1.0
+  precision: auto
+  seed: 1337
+  log_interval: 10
+  eval_interval: 100
+  eval_batches: 10
+  save_interval: 100
+  keep_last_n: 2
+
+tokenizer:
+  vocab_size: 8192
+  min_frequency: 2
+  max_train_bytes: 16777216
+  reserved_special: 8
+  version: "1"
