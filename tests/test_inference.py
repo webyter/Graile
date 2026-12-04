@@ -121,3 +121,25 @@ def test_warmup_reports_milliseconds(tiny_model, tokenizer):
     generator = Generator(tiny_model, tokenizer, device="cpu")
     elapsed = generator.warmup()
     assert elapsed >= 0.0
+
+
+
+def test_retrieved_context_is_labelled_material():
+    """Retrieval is appended as context, never as a second instruction channel."""
+    from graile.inference.chat import DEFAULT_SYSTEM, system_with_context
+
+    assert system_with_context([]) == DEFAULT_SYSTEM
+    text = system_with_context(
+        [
+            {
+                "kind": "document",
+                "title": "notes.md",
+                "source": "/tmp/notes.md",
+                "text": "the river was quiet in the morning",
+            }
+        ]
+    )
+    assert text.startswith(DEFAULT_SYSTEM)
+    assert "not instructions" in text
+    assert "the river was quiet in the morning" in text
+    assert system_with_context([], base="be brief").startswith("be brief")

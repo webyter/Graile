@@ -1,9 +1,10 @@
-"""Turn raw inputs into clean, deduplicated, split datasets.
+"""Turn raw inputs into split datasets, keeping every document as it came in.
 
-The output of this stage is plain JSONL per split plus a manifest that records
-exactly what went in, what was dropped and why, and the digest of every file
-produced. Training never reads raw data directly - it reads these processed
-files, so a run can always be traced back to a manifest.
+Nothing is filtered or merged by default (see ``ContentFilter`` and the
+``deduplicate`` argument). The output is plain JSONL per split plus a manifest
+that records exactly what went in, what was dropped and why, and the digest of
+every file produced. Training never reads raw data directly - it reads these
+processed files, so a run can always be traced back to a manifest.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ def _split_for(text: str, ratios: tuple[float, float, float]) -> str:
 class PrepareStats:
     name: str
     inputs: list[str]
-    policy: str = "open"
+    policy: str = "none"
     kept: int = 0
     bytes_kept: int = 0
     duplicates: int = 0
@@ -87,8 +88,9 @@ def prepare_dataset(
     inputs: list[str | Path],
     ratios: tuple[float, float, float] = (0.98, 0.01, 0.01),
     content_filter: ContentFilter | None = None,
-    policy: str = "open",
+    policy: str = "none",
     dedupe_threshold: float = 0.8,
+    deduplicate: bool = False,
     seed: int = 1337,
     out_dir: str | Path | None = None,
     max_docs: int | None = None,
@@ -96,10 +98,13 @@ def prepare_dataset(
 ) -> dict[str, Any]:
     """Clean, deduplicate and split one dataset. Returns the manifest.
 
-    ``policy`` defaults to ``open``: content is not filtered. ``standard`` and
-    ``strict`` add opt-in data hygiene (spam, quality floor, credential
-    removal). Duplicate removal always happens - it is a redundancy measure,
-    not a judgement about the text.
+    ``policy`` defaults to ``none``: nothing is inspected and nothing is
+    removed, so every document is written out exactly as it was read. ``open``
+    detects and reports secret- and PII-shaped strings while keeping them;
+    ``standard`` and ``strict`` add opt-in data hygiene (spam, quality floor,
+    credential removal). ``deduplicate`` is off by default as well: pass it to
+    merge exact and near duplicates, which is a redundancy measure rather than
+    a judgement about the text.
     """
     if abs(sum(ratios) - 1.0) > 1e-6:
         raise ValueError("split ratios must sum to 1")
@@ -107,7 +112,7 @@ def prepare_dataset(
         raise ValueError("no input files given")
 
     content_filter = content_filter or ContentFilter(policy=policy)  # type: ignore[arg-type]
-    dedupe = MinHashDeduplicator(threshold=dedupe_threshold)
+    deduper = MinHashDeduplicator(threshold=dedupe_threshold) if deduplicate else None
     target = Path(out_dir) if out_dir else paths.processed_dir() / name
     target.mkdir(parents=True, exist_ok=True)
 
@@ -127,11 +132,15 @@ def prepare_dataset(
             return
         for flag, count in decision.flags.items():
             stats.flags[flag] += count
-        is_duplicate, similarity, original = dedupe.add(document.text, label=document.doc_id)
-        if is_duplicate:
-            stats.duplicates += 1
-            stats.dropped["duplicate"] += 1
-            return
+        original: int | None = None
+        if deduper is not None:
+            is_duplicate, _similarity, original = deduper.add(
+                document.text, label=document.doc_id
+            )
+            if is_duplicate:
+                stats.duplicates += 1
+                stats.dropped["duplicate"] += 1
+                return
         split = _split_for(document.text, ratios)
         record = {
             "text": document.text,
@@ -174,7 +183,7 @@ def prepare_dataset(
     manifest.update(
         {
             "filters": content_filter.to_dict(),
-            "dedupe": dedupe.stats(),
+            "dedupe": deduper.stats() if deduper is not None else {"enabled": False},
             "split_ratios": list(ratios),
             "seed": seed,
             "licenses": licenses or [],

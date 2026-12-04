@@ -39,6 +39,9 @@ jobs:
       - name: Tests
         run: pytest -q --durations=10
 
+      - name: Service smoke (real socket on loopback)
+        run: ./scripts/service_smoke.sh
+
       # Informational: records what this runner can actually do, and prints the
       # real loss/throughput of a short training run. Nothing here fails the
       # build; the assertions live in the suite above.
@@ -60,4 +63,62 @@ jobs:
           path: |
             .graile-ci/**
             logs/**
+          if-no-files-found: ignore
+
+  compat:
+    # The README promises Python 3.10 or newer, so the oldest supported
+    # version runs the fast tests here. Slow integration runs stay in `test`:
+    # this job checks that the code imports and the suite works on 3.10.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GRAILE_HOME: ${{ github.workspace }}/.graile-ci
+      OMP_NUM_THREADS: "2"
+      GRAILE_LOG_LEVEL: warning
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements-cpu.txt
+
+      - name: Install dependencies (CPU wheels)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-cpu.txt
+          pip install -e . --no-deps
+
+      - name: Fast tests on Python 3.10
+        run: pytest -q -m "not slow" --durations=10
+
+  frontend:
+    # The dashboard is TypeScript, not Python: typecheck it and build it into
+    # frontend/dist, which the service serves. This is the only job that
+    # compiles the dashboard, so a broken page fails the build here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install
+        run: cd frontend && npm install
+
+      - name: Typecheck
+        run: cd frontend && npx tsc --noEmit
+
+      - name: Build
+        run: cd frontend && npm run build
+
+      - name: Upload the built dashboard on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graile-frontend-logs
+          path: frontend/dist
           if-no-files-found: ignore

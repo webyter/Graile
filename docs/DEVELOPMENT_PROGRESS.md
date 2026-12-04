@@ -15,9 +15,10 @@ file: a phase is only marked done when a test or a recorded run proves it.
 | 5 | Evaluation reports and INT8 comparison | done (CPU) | `graile evaluate`, `graile benchmark --quantize` |
 | 6 | Instruction training with masked loss | done | `test_instruction_training_runs` |
 | 7 | Continual training, replay, promotion gate | done | `test_continual_replay_mixes_sources`, `training/continual.py` |
-| 8 | SQLite storage, FastAPI, React dashboard | **not started** | `graile serve` exits with an explanation |
-| 9 | Security review, packaging, deployment | partial | safe checkpoint loading, local-only, no service yet |
-| 10 | Growth and multimodal interfaces | designed only | `docs/ARCHITECTURE.md` §4 |
+| 8 | SQLite storage, RAG index, FastAPI, React dashboard | API and index done; dashboard built in CI | `tests/test_storage.py`, `test_service.py`, `test_knowledge.py`; `frontend` job |
+| 9 | Security, packaging, deployment | partial | Argon2id password, loopback bind, CSRF, rate limits, backups, optional TLS (`tests/test_service.py`); portable packages (`tests/test_packaging.py`); deployment not done |
+| 10 | Preference optimisation (stage F, DPO) | done on synthetic pairs | `tests/test_preference.py` |
+| 11 | Verifiable RL (stage G) and multimodal interfaces | designed only | `docs/ARCHITECTURE.md` §4 |
 
 ## Measured results
 
@@ -63,7 +64,8 @@ extrapolations to the 10M `mini` preset or to your machine; run
 
 Verified by automated tests (run in CI on Linux, CPU-only):
 
-* 72 tests pass and `ruff check` is clean on every push (workflow `CI`);
+* the whole suite passes and `ruff check` is clean on every push (workflow
+  `CI`); the count is in the run itself, not in this file;
 * tokenizer round-trips including unicode, code, whitespace and special tokens;
 * causal masking (changing the future does not change the past logits);
 * SDPA and the explicit attention path agree;
@@ -73,7 +75,27 @@ Verified by automated tests (run in CI on Linux, CPU-only):
 * a real training run reduces loss, with validation loss recorded;
 * checkpoints are atomic, integrity-checked, rotated, and resumable;
 * dataset splits do not overlap;
-* the CLI runs and fails loudly.
+* the CLI runs and fails loudly;
+* SQLite migrations are idempotent, a newer schema is refused, and a backup
+  reads back with the same rows;
+* conversations, messages, memories and recall round-trip through the database;
+* the retrieval index replaces a re-ingested path, removes a deleted
+  document's postings, and ranks the matching passage first;
+* the API refuses a request without a session cookie, refuses a write without
+  the CSRF header, rejects a wrong password, rate limits sign-in, and answers
+  409 when there is no checkpoint to chat with;
+* portable packages carry weights, config and tokenizer, verify every member
+  digest, and refuse an altered package before installing anything;
+* conversation consolidation is extractive, idempotent, and reaches recall
+  through the same memory search as a hand-written memory;
+* a preference run reads prompt/chosen/rejected pairs, writes step and eval
+  records, moves at least one weight, and keeps the source training step;
+* retrieval recall@k and MRR are computed against a labelled set, and a miss
+  is reported with the passages that were returned instead;
+* fixed task sets are scored by exact match, and a task prompt found in a
+  prepared dataset is reported as contamination rather than counted;
+* the tokenizer search is one function shared by the CLI, the service and the
+  package writer, and an explicit path is returned first (test_tokenizer.py).
 
 Not verified anywhere yet, and therefore not claimed:
 
@@ -81,6 +103,21 @@ Not verified anywhere yet, and therefore not claimed:
 * `torch.compile` on the inference model;
 * dynamic INT8 quantisation beyond what CPU CI exercises;
 * PM2 supervision via `start.sh` / `stop.sh`;
+* the dashboard in a browser: CI typechecks and builds it, but no page was
+  opened while writing this, and its fetch/SSE wiring has no automated test;
+* the service on a real socket (the tests use FastAPI's `TestClient`); the
+  `scripts/service_smoke.sh` check binds a loopback port in CI, but it has not
+  run here;
+* the Python 3.10 compat job and the dashboard job in CI: neither has run yet;
+* TLS in a browser: the certificate/key flags are validated, but no handshake
+  is exercised in CI;
+* ONNX and GGUF export (not implemented on purpose: no verifiable runtime);
+* retrieval against a standard benchmark: the numbers come from the labelled
+  set you supply, so they are comparable only with the same labels;
+* DPO at scale: the test is four synthetic pairs and three steps, so nothing
+  here says preference training improves a real model;
+* task accuracy on a trained model: the sets are nine prompts and the test runs
+  one of them with a 32-wide model, so no benchmark number is claimed;
 * multi-GPU or multi-node training (not implemented);
 * Windows.
 
@@ -92,37 +129,51 @@ Not verified anywhere yet, and therefore not claimed:
   measured.
 * Instruction and preference training are implemented but untested at scale; the
   SFT tests use eight examples.
-* Preference optimisation (stage F) and verifiable RL (stage G) are **not**
-  implemented. There is no preference loss, no reward model and no execution
-  harness in this build. The plan lists them as later stages; this file will say
-  so until they exist.
+* Preference optimisation (stage F) is implemented as DPO and tested on four
+  synthetic pairs with a tiny model. That says the code runs and its loss is
+  finite, not that DPO improves a real model. Verifiable RL (stage G) is not
+  implemented: there is no reward model and no execution harness.
 * No tokenizer expansion across checkpoints: a tokenizer change requires a new
   tokenizer and, realistically, retraining. The guard rails exist (fingerprints);
   the migration tool does not.
 * No batched inference; generation is batch size 1.
+* Retrieval is lexical. A question that shares no word with the passage that
+  answers it will not find it; that is the price of not downloading a
+  pretrained embedding model.
+* The service is single-user: no roles, and no encryption at rest beyond file
+  modes. It binds to `127.0.0.1` and refuses anything else; TLS is optional
+  and off unless a certificate and key are passed.
+* Consolidation is extractive: a conversation becomes its first question and
+  last answer, not a summary written by the model.
 
 ## Content policy
 
-There is no censorship layer. `graile dataset prepare` defaults to
-`--policy open`: no topic, profanity, quality or language filtering; only empty
-documents and duplicates are removed. Credential- and PII-shaped strings are
-detected and counted in the manifest but kept, unless `--drop-secrets` or a
-stricter policy is passed. The chat template ships a neutral system message with
-no behavioural constraints, and no refusal examples are inserted anywhere.
+There is no censorship layer, and nothing is inspected in the default path.
+`graile dataset prepare` defaults to `--policy none`: no length gate, no topic,
+profanity, quality or language check, no spam heuristic, and no credential or
+PII scan; every document is written out as it was read. `--policy open`
+detects and counts credential- and PII-shaped strings in the manifest while
+keeping them. `--policy standard`/`strict` add the opt-in drops, and
+`--drop-secrets` needs one of those inspecting policies. Duplicate merging
+is off by default as well; `--dedupe` turns it on, because duplicates are
+redundant rather than objectionable. The chat template ships a neutral
+system message with no behavioural constraints, and no refusal examples are
+inserted anywhere.
 
 The consequence is stated plainly rather than hidden: the model reflects its
-corpus, including anything undesirable in it. That is why secret detection
-exists as an opt-in tool and why the manifest reports what it found.
+corpus, including anything undesirable in it. That is why the scanners exist
+as opt-in tools and why an inspecting manifest reports what it found.
 
 ## Next round
 
-1. SQLite storage (runs, metrics, conversations, memories, dataset metadata)
-   with migrations and backups.
-2. FastAPI service: generation streaming over SSE, training control, dataset
-   and checkpoint management, system resources — bound to `127.0.0.1` by
-   default, single-user password auth with Argon2id and CSRF protection.
-3. React + TypeScript dashboard over that API, with real metrics only.
-4. Evaluation suite expansion: fixed task sets for arithmetic, code and
-   instruction following, contamination checks between eval and training data.
-5. Portable export/import packages (weights + tokenizer + config, and full
-   resumable training state) with checksums.
+1. Verifiable RL (stage G): a sandboxed execution harness, a reward signal
+   and a policy-gradient loop. Preference optimisation (stage F) is done.
+2. Larger task sets: the nine prompts are a smoke set; add held-out items per
+   task and record measured accuracy per checkpoint.
+3. Retrieval benchmark: a fixed labelled set over the bundled corpus, so
+   recall@k can be compared between versions instead of only within one.
+4. Learned memory consolidation: the extractive form exists; a model-written
+   summary needs a trained checkpoint and a prompt contract.
+5. Deployment packaging: a systemd unit and a release archive around the
+   existing `.graile` packages.
+6. Multimodal interfaces (see `docs/ARCHITECTURE.md` §4).

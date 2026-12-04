@@ -34,14 +34,24 @@ def test_language_detection():
     assert detect_language("Привет мир") == "ru"
 
 
+def test_default_policy_inspects_nothing():
+    """The default policy measures no document and removes none of it."""
+    text = "api_key = 'abcdefghijklmnop1234567890'"
+    decision = ContentFilter().evaluate(text)
+    assert ContentFilter().policy == "none"
+    assert decision.keep
+    assert decision.flags == {}
+    assert decision.quality == 0.0
+    assert ContentFilter().evaluate("").keep, "not even an empty document is gated"
+
+
 def test_open_policy_keeps_content_and_flags_secrets():
-    """The default policy never drops a document for what it says."""
+    """The opt-in open policy reports what it finds and drops nothing."""
     text = (
         "This paragraph is long enough to pass the length filter and it mentions an API key. "
         "api_key = 'abcdefghijklmnop1234567890'"
     )
-    decision = ContentFilter().evaluate(text)
-    assert ContentFilter().policy == "open"
+    decision = ContentFilter(policy="open").evaluate(text)
     assert decision.keep
     assert decision.flags.get("secrets", 0) >= 1
 
@@ -62,7 +72,7 @@ def test_clean_text_is_kept():
         "The optimiser step happens once every few micro-batches, which is why the loss "
         "is divided by the accumulation count before the backward pass."
     )
-    decision = ContentFilter().evaluate(text)
+    decision = ContentFilter(policy="open").evaluate(text)
     assert decision.keep
     assert 0.0 < decision.quality <= 1.0
 
@@ -70,7 +80,7 @@ def test_clean_text_is_kept():
 def test_spam_is_rejected_when_the_policy_asks():
     text = "buy now click here limited time offer free crypto 100% guaranteed " * 3
     assert not ContentFilter(policy="standard").evaluate(text).keep
-    assert ContentFilter().evaluate(text).keep, "the open policy does not judge the text"
+    assert ContentFilter().evaluate(text).keep, "the default policy does not judge the text"
 
 
 def test_minhash_finds_near_duplicates():
@@ -120,7 +130,7 @@ def test_prepare_dataset_writes_separated_splits(tmp_path: Path):
         [raw],
         ratios=(0.7, 0.3, 0.0),
         out_dir=tmp_path / "processed",
-        content_filter=ContentFilter(min_quality=0.0, min_chars=32),
+        content_filter=ContentFilter(policy="open", min_quality=0.0, min_chars=32),
     )
     assert manifest["kept"] > 10
     assert manifest["split_digests"]["train"]
@@ -134,6 +144,25 @@ def test_prepare_dataset_writes_separated_splits(tmp_path: Path):
     }
     assert train_hashes and val_hashes
     assert not (train_hashes & val_hashes)
+
+
+def test_duplicate_merging_is_opt_in(tmp_path: Path):
+    """Nothing is merged unless asked: the default keeps both copies."""
+    raw = tmp_path / "dupes.txt"
+    paragraph = "A document that is long enough to be written out unchanged. " * 3
+    raw.write_text("\n\n".join([paragraph, paragraph]), encoding="utf-8")
+    plain = prepare_dataset(
+        "dupes", [raw], ratios=(1.0, 0.0, 0.0), out_dir=tmp_path / "plain"
+    )
+    merged = prepare_dataset(
+        "dupes",
+        [raw],
+        ratios=(1.0, 0.0, 0.0),
+        out_dir=tmp_path / "merged",
+        deduplicate=True,
+    )
+    assert plain["kept"] == 2 and plain["duplicates"] == 0
+    assert merged["kept"] == 1 and merged["duplicates"] == 1
 
 
 def test_tokenize_and_pack(tokenizer, tmp_path: Path):

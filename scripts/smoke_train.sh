@@ -25,7 +25,7 @@ echo
 echo "== dataset =="
 mkdir -p datasets/raw/smoke
 cp tests/fixtures/seed_corpus.txt datasets/raw/smoke/corpus.txt
-"${VENV_BIN}" dataset prepare smoke --min-quality 0.0 --min-chars 32
+"${VENV_BIN}" dataset prepare smoke
 "${VENV_BIN}" dataset tokenize smoke --split all
 
 echo

@@ -115,3 +115,20 @@ def test_invalid_ids_raise(tokenizer: Tokenizer):
 def test_duplicate_merge_rejected():
     with pytest.raises(ValueError):
         Tokenizer([(256, 257), (256, 257)], ["<|bos|>"])
+
+
+
+def test_shared_lookup_finds_and_reports_the_tokenizer(
+    tokenizer: Tokenizer, tmp_path, monkeypatch
+):
+    """One lookup for the CLI, the service and the package writer."""
+    from graile.core.tokenizer_lookup import find_tokenizer, load_tokenizer
+
+    explicit = tmp_path / "explicit.json"
+    tokenizer.save(explicit)
+    assert find_tokenizer(explicit) == explicit.resolve()
+    assert load_tokenizer(explicit).vocab_size == tokenizer.vocab_size
+
+    monkeypatch.setenv("GRAILE_HOME", str(tmp_path / "empty-home"))
+    with pytest.raises(FileNotFoundError, match="no tokenizer.json"):
+        find_tokenizer()

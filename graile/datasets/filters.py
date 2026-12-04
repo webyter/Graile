@@ -1,18 +1,21 @@
-"""Content filtering: quality, spam, secrets, personal data and language.
+"""Content scanning: quality, spam, secrets, personal data and language.
 
-**Graile does not censor.** The default policy is ``open``: nothing is dropped
-for what it says, which language it is in, or which words it uses. The only
-thing that can remove a document under ``open`` is being empty or shorter than
-``min_chars``.
+**Graile neither censors nor inspects by default.** The default policy is
+``none``: ``graile dataset prepare`` runs no check at all. Every document that
+is read is written out exactly as it came in - no length gate, no language or
+script detection, no spam heuristic, no quality score, no credential or
+personal-data scan, and nothing flagged. What the model learns is what you
+gave it, unchanged.
 
-Filtering exists as opt-in data hygiene, because a model trained on a corpus
-full of scraped credentials will happily memorise them:
+The scanners below exist because a model trained on a corpus full of scraped
+credentials will happily memorise them. They are opt-in and never the default:
 
 ===========  ============================================================
 policy       behaviour
 ===========  ============================================================
-``open``     keep everything above ``min_chars``; record, never drop, any
-             secret- or PII-shaped strings found (default)
+``none``     inspect nothing; keep every document verbatim (default)
+``open``     keep everything; detect, report and keep secret-/PII-shaped
+             strings
 ``standard`` drop spam and very low-quality documents; drop documents with
              credential-shaped strings; flag personal data
 ``strict``   as ``standard`` plus a higher quality bar and PII dropping
@@ -31,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 Policy = Literal["drop", "flag", "allow"]
-ContentPolicy = Literal["open", "standard", "strict"]
+ContentPolicy = Literal["none", "open", "standard", "strict"]
 
 SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
     "private_key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"),
@@ -196,15 +199,16 @@ def is_spam(text: str) -> tuple[bool, str]:
 class ContentFilter:
     """Applies a content policy to a document.
 
-    ``open`` is the default and is deliberately permissive: it performs no
-    content, topic, language or profanity judgement at all.
+    ``none`` is the default and does nothing: ``evaluate`` keeps every text it
+    is given, without measuring it. Nothing here looks at a document unless you
+    choose ``open`` (detect and report, keep), ``standard`` or ``strict``.
     """
 
     def __init__(
         self,
-        policy: ContentPolicy = "open",
+        policy: ContentPolicy = "none",
         *,
-        min_chars: int = 32,
+        min_chars: int | None = None,
         max_chars: int = 4_000_000,
         min_quality: float | None = None,
         secret_policy: Policy | None = None,
@@ -214,15 +218,29 @@ class ContentFilter:
         check_language: bool | None = None,
         spam_check: bool | None = None,
     ) -> None:
-        if policy not in ("open", "standard", "strict"):
+        if policy not in ("none", "open", "standard", "strict"):
             raise ValueError(f"unknown content policy {policy!r}")
+        if policy == "none" and (
+            (min_quality is not None and min_quality > 0.0)
+            or (min_chars is not None and min_chars > 0)
+            or secret_policy in ("drop", "flag")
+            or pii_policy in ("drop", "flag")
+            or allowed_languages is not None
+            or check_language is True
+            or spam_check is True
+        ):
+            raise ValueError(
+                "policy 'none' inspects nothing; use 'open' to detect and keep, "
+                "or 'standard'/'strict' to drop"
+            )
         self.policy: ContentPolicy = policy
         standards = {
+            "none": dict(min_quality=0.0, secret_policy="allow", pii_policy="allow", spam=False, language=False),
             "open": dict(min_quality=0.0, secret_policy="flag", pii_policy="allow", spam=False, language=False),
             "standard": dict(min_quality=0.25, secret_policy="drop", pii_policy="flag", spam=True, language=True),
             "strict": dict(min_quality=0.40, secret_policy="drop", pii_policy="drop", spam=True, language=True),
         }[policy]
-        self.min_chars = int(min_chars)
+        self.min_chars = int(min_chars) if min_chars is not None else (0 if policy == "none" else 32)
         self.max_chars = int(max_chars)
         self.min_quality = float(standards["min_quality"] if min_quality is None else min_quality)
         self.secret_policy: Policy = secret_policy or standards["secret_policy"]  # type: ignore[assignment]
@@ -263,6 +281,10 @@ class ContentFilter:
         return found
 
     def evaluate(self, text: str) -> Decision:
+        if self.policy == "none":
+            # Nothing is measured: no length gate, no language, no spam, no
+            # quality score, no credential or PII scan, no flag.
+            return Decision(True, "unrestricted", 0.0, "unknown")
         length = len(text)
         if length < self.min_chars:
             return Decision(False, "too short", 0.0, "unknown")

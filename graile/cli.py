@@ -40,11 +40,15 @@ dataset_app = typer.Typer(no_args_is_help=True, help="Fetch, import, prepare and
 tokenizer_app = typer.Typer(no_args_is_help=True, help="Train and inspect the BPE tokenizer.")
 model_app = typer.Typer(no_args_is_help=True, help="Create, inspect, export and activate models.")
 train_app = typer.Typer(no_args_is_help=True, help="Run and control training.")
+memory_app = typer.Typer(no_args_is_help=True, help="Remember, recall and forget.")
+knowledge_app = typer.Typer(no_args_is_help=True, help="Index your own files and search them.")
 app.add_typer(hardware_app, name="hardware")
 app.add_typer(dataset_app, name="dataset")
 app.add_typer(tokenizer_app, name="tokenizer")
 app.add_typer(model_app, name="model")
 app.add_typer(train_app, name="train")
+app.add_typer(memory_app, name="memory")
+app.add_typer(knowledge_app, name="knowledge")
 
 
 # --------------------------------------------------------------------------
@@ -64,6 +68,7 @@ def _info(message: str) -> None:
 
 
 def _find_tokenizer(explicit: Optional[str] = None) -> "object":
+    from graile.core.tokenizer_lookup import find_tokenizer
     from graile.tokenizer.vocab import Tokenizer
 
     if explicit:
@@ -71,19 +76,13 @@ def _find_tokenizer(explicit: Optional[str] = None) -> "object":
         if not path.exists():
             _fail(f"tokenizer not found: {path}")
         return Tokenizer.load(path)
-    candidates: list[Path] = []
-    for default in (paths.models_dir() / "tokenizer.json", paths.tokenized_dir() / "tokenizer.json"):
-        if default.exists():
-            candidates.append(default)
-    candidates.extend(
-        sorted(paths.models_dir().glob("*/tokenizer.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    )
-    if not candidates:
+    try:
+        return Tokenizer.load(find_tokenizer())
+    except FileNotFoundError:
         _fail(
             "no tokenizer found. Train one with `graile tokenizer train <text> "
             "--out models/tokenizer.json` or pass --tokenizer."
         )
-    return Tokenizer.load(candidates[0])
 
 
 def _load_experiment_or_presets(config: Optional[str], preset: str) -> dict:
@@ -305,33 +304,41 @@ def dataset_prepare(
         None, "--input", "-i", help="Files/directories. Defaults to datasets/raw/<name>."
     ),
     policy: str = typer.Option(
-        "open",
+        "none",
         "--policy",
-        help="open (default, no content filtering) | standard | strict",
+        help="none (default: nothing inspected) | open (detect, keep) | standard | strict",
     ),
     min_quality: Optional[float] = typer.Option(
-        None, "--min-quality", help="Quality floor in [0, 1]; 0 under the open policy."
+        None, "--min-quality", help="Quality floor in [0, 1]; needs an inspecting policy."
     ),
-    min_chars: int = typer.Option(
-        32, "--min-chars", help="Minimum document length (the only gate under 'open')."
+    min_chars: Optional[int] = typer.Option(
+        None, "--min-chars", help="Minimum document length; no gate under the default policy."
     ),
     languages: Optional[str] = typer.Option(
         None, help="Comma separated allowed languages, e.g. en,es."
     ),
     spam: Optional[bool] = typer.Option(
-        None, "--spam/--no-spam", help="Spam heuristic (off under the open policy)."
+        None, "--spam/--no-spam", help="Spam heuristic; needs an inspecting policy."
     ),
     drop_secrets: bool = typer.Option(
-        False, "--drop-secrets", help="Remove documents containing credential-shaped strings."
+        False, "--drop-secrets", help="Remove documents with credential-shaped strings (needs --policy open/standard/strict)."
+    ),
+    deduplicate: bool = typer.Option(
+        False,
+        "--dedupe/--no-dedupe",
+        help="Merge exact/near duplicates (off by default: nothing is dropped).",
     ),
     dedupe_threshold: float = typer.Option(0.8, help="Near-duplicate Jaccard threshold."),
     train_ratio: float = typer.Option(0.98, help="Train split fraction."),
 ) -> None:
     """Clean, deduplicate and split a dataset into train/val/test JSONL.
 
-    Nothing is removed for its content unless you ask: the default policy is
-    ``open``. Duplicates are always removed, and credentials are reported in
-    the manifest even when they are kept.
+    Nothing is inspected or removed by default: the policy is ``none``, so every
+    document is written out exactly as it was read - no length gate, no language
+    or spam check, no quality score, no credential or PII scan. Choose ``open``
+    to detect and report those strings while keeping them, or ``standard`` /
+    ``strict`` for opt-in data hygiene. ``--dedupe`` merges exact and near
+    duplicates; that is redundancy, not a judgement about the text.
     """
     from graile.datasets.filters import ContentFilter
     from graile.datasets.prepare import prepare_dataset
@@ -363,6 +370,7 @@ def dataset_prepare(
         ratios=ratios,
         content_filter=content_filter,
         dedupe_threshold=dedupe_threshold,
+        deduplicate=deduplicate,
     )
     _ok(
         f"prepared {name}: {manifest['kept']} documents kept, "
@@ -653,8 +661,16 @@ def model_export(
     checkpoint: Optional[str] = typer.Option(None, "--checkpoint"),
     run: Optional[str] = typer.Option(None, "--run"),
     out: Optional[str] = typer.Option(None, "--out", help="Target .safetensors path."),
+    package: Optional[str] = typer.Option(
+        None, "--package", help="Also write a portable .graile package here."
+    ),
+    include_training: bool = typer.Option(
+        False,
+        "--include-training",
+        help="Put checkpoint.pt in the package so training can resume from it.",
+    ),
 ) -> None:
-    """Export weights as safetensors with configuration and tokenizer metadata."""
+    """Export weights as safetensors, and optionally one portable package."""
     from graile.training.checkpoint import (
         build_model_from_payload,
         export_safetensors,
@@ -674,6 +690,55 @@ def model_export(
         model, target, model_config, tokenizer_info=payload.get("tokenizer") or {}
     )
     _ok(f"exported weights: {written} ({target.stat().st_size / 1024**2:.1f} MB)")
+
+    if package or include_training:
+        from graile.packaging import export_package
+
+        try:
+            built = export_package(
+                path,
+                paths.resolve(package) if package else None,
+                include_training=include_training,
+                name=path.parent.name,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            _fail(str(exc))
+        _ok(
+            f"packaged {built['kind']} package: {built['path']} "
+            f"({built['bytes'] / 1024**2:.1f} MB; digests in its manifest.json)"
+        )
+
+
+@model_app.command("import")
+def model_import(
+    package: str = typer.Argument(..., help="Portable .graile package."),
+    name: Optional[str] = typer.Option(
+        None, "--name", help="Local name for the imported model."
+    ),
+    run_dir: Optional[str] = typer.Option(
+        None, "--run-dir", help="Checkpoint directory to install into."
+    ),
+) -> None:
+    """Verify every digest in a package, then install it as a local run."""
+    from graile.packaging import import_package
+
+    try:
+        imported = import_package(
+            paths.resolve(package),
+            name=name,
+            run_dir=paths.resolve(run_dir) if run_dir else None,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        _fail(str(exc))
+    _ok(
+        f"imported {imported['kind']} package as run {imported['run']} "
+        f"(step {imported['step']})"
+    )
+    typer.echo(f"checkpoint: {imported['checkpoint']}")
+    if imported.get("tokenizer"):
+        typer.echo(f"tokenizer : {imported['tokenizer']}")
+    if imported.get("model_dir"):
+        typer.echo(f"model dir : {imported['model_dir']}")
 
 
 @model_app.command("activate")
@@ -940,6 +1005,54 @@ def train_continual_cmd(
     typer.echo(json.dumps(result, indent=2, default=str))
 
 
+@train_app.command("preference")
+def train_preference_cmd(
+    pairs: str = typer.Option(
+        ..., "--pairs", help="JSONL of prompt/chosen/rejected rows."
+    ),
+    checkpoint: str = typer.Option(
+        ..., "--checkpoint", help="Policy checkpoint to start from."
+    ),
+    steps: int = typer.Option(40, "--steps"),
+    beta: float = typer.Option(0.1, "--beta"),
+    lr: float = typer.Option(5e-5, "--lr"),
+    seq_len: int = typer.Option(256, "--seq-len"),
+    run_name: str = typer.Option("preference", "--run-name"),
+    out_dir: Optional[str] = typer.Option(None, "--out-dir"),
+    tokenizer_path: Optional[str] = typer.Option(None, "--tokenizer"),
+    device: str = typer.Option("auto"),
+    eval_every: int = typer.Option(10, "--eval-every"),
+    seed: int = typer.Option(1337, "--seed"),
+) -> None:
+    """Preference optimisation (stage F) on chosen/rejected answers."""
+    from graile.training.checkpoint import load_checkpoint
+    from graile.training.preference import train_preference
+
+    payload = load_checkpoint(paths.resolve(checkpoint))
+    declared = tokenizer_path or (payload.get("tokenizer") or {}).get("path")
+    tokenizer = _find_tokenizer(
+        declared if declared and paths.resolve(declared).exists() else None
+    )
+    try:
+        summary = train_preference(
+            paths.resolve(pairs),
+            checkpoint=paths.resolve(checkpoint),
+            tokenizer=tokenizer,
+            steps=steps,
+            lr=lr,
+            beta=beta,
+            seq_len=seq_len,
+            run_name=run_name,
+            out_dir=paths.resolve(out_dir) if out_dir else None,
+            device=device,
+            eval_every=eval_every,
+            seed=seed,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        _fail(str(exc))
+    typer.echo(json.dumps(summary, indent=2))
+
+
 def _control(run: str, action: str) -> None:
     from graile.training.checkpoint import find_run_dir
     from graile.training.control import ControlChannel
@@ -1035,6 +1148,72 @@ def evaluate_cmd(
     _ok(f"report: {written}")
 
 
+@app.command("tasks")
+def tasks_cmd(
+    checkpoint: Optional[str] = typer.Option(None, "--checkpoint"),
+    run: Optional[str] = typer.Option(None, "--run"),
+    set_name: str = typer.Option(
+        "all", "--set", help="arithmetic | code | instruction | all"
+    ),
+    max_new_tokens: int = typer.Option(24, "--max-tokens"),
+    limit: Optional[int] = typer.Option(
+        None, "--limit", help="Maximum number of tasks to run in total."
+    ),
+    contamination_dataset: Optional[str] = typer.Option(
+        None,
+        "--contamination",
+        help="Prepared dataset to check the task prompts against.",
+    ),
+) -> None:
+    """Score fixed task sets, and optionally check prompt contamination."""
+    from graile.datasets.binshard import iter_processed_texts
+    from graile.evaluation.tasks import (
+        CONTAMINATION_TOKENS,
+        contamination,
+        evaluate_task_sets,
+        select_tasks,
+    )
+
+    generator, _, tokenizer, _ = _load_generator(checkpoint, run, None)
+    sets = None if set_name == "all" else (set_name,)
+    try:
+        reports = evaluate_task_sets(
+            generator,
+            sets=sets,
+            max_new_tokens=max_new_tokens,
+            limit=limit,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    for report in reports:
+        _ok(
+            f"{report['set']}: {report['correct']}/{report['tasks']} "
+            f"({report['accuracy']:.1%})"
+        )
+        for result in report["results"]:
+            if not result["correct"]:
+                typer.echo(
+                    f"  miss: {result['prompt']} -> {str(result['generated'])[:80]!r}"
+                )
+    if contamination_dataset:
+        processed = paths.processed_dir() / contamination_dataset / "train.jsonl"
+        if not processed.exists():
+            _fail(f"no processed split at {processed}")
+        hits = contamination(
+            select_tasks(sets), iter_processed_texts(processed), tokenizer
+        )
+        if hits:
+            typer.echo(json.dumps(hits, indent=2))
+            _fail(
+                f"{len(hits)} task prompt(s) already appear in "
+                f"{contamination_dataset}; the accuracy above is not held out"
+            )
+        _ok(
+            f"no task prompt shares {CONTAMINATION_TOKENS} tokens with "
+            f"{contamination_dataset}"
+        )
+
+
 @app.command("benchmark")
 def benchmark_cmd(
     quick: bool = typer.Option(False, "--quick"),
@@ -1102,60 +1281,402 @@ def chat_cmd(
     system: str = typer.Option("", "--system", help="Override the system prompt."),
     max_tokens: int = typer.Option(160, "--max-tokens"),
     temperature: float = typer.Option(0.8, "--temperature"),
+    context: bool = typer.Option(
+        True,
+        "--context/--no-context",
+        help="Add recalled memories and indexed passages to the prompt.",
+    ),
 ) -> None:
     """Interactive local chat. Type /exit to leave, /reset to clear history."""
-    from graile.inference.chat import format_prompt
+    from graile.inference.chat import format_prompt, system_with_context
     from graile.inference.engine import SamplingParams
+    from graile.storage.store import Store
 
     generator, _, _, _ = _load_generator(checkpoint, run, None)
+    store = Store() if context else None
     history: list[dict[str, str]] = []
     typer.echo("Graile chat - /exit to quit, /reset to clear.")
-    while True:
-        try:
-            line = input("you> ").strip()
-        except (EOFError, KeyboardInterrupt):
+    try:
+        while True:
+            try:
+                line = input("you> ").strip()
+            except (EOFError, KeyboardInterrupt):
+                typer.echo("")
+                return
+            if not line:
+                continue
+            if line in ("/exit", "/quit"):
+                return
+            if line == "/reset":
+                history.clear()
+                typer.echo("history cleared")
+                continue
+            history.append({"role": "user", "content": line})
+            base = system or None
+            if store is not None:
+                items = store.context_for(line)
+                if items:
+                    _info(f"context: {len(items)} passage(s) and memory(ies)")
+                base = system_with_context(items, base)
+            prompt = format_prompt(history, system=base)
+            typer.echo("graile> ", nl=False)
+            parts: list[str] = []
+            for chunk in generator.stream(
+                prompt, SamplingParams(max_new_tokens=max_tokens, temperature=temperature)
+            ):
+                typer.echo(chunk, nl=False)
+                parts.append(chunk)
             typer.echo("")
-            return
-        if not line:
-            continue
-        if line in ("/exit", "/quit"):
-            return
-        if line == "/reset":
-            history.clear()
-            typer.echo("history cleared")
-            continue
-        history.append({"role": "user", "content": line})
-        prompt = format_prompt(history, system=system or None)
-        typer.echo("graile> ", nl=False)
-        parts: list[str] = []
-        for chunk in generator.stream(
-            prompt, SamplingParams(max_new_tokens=max_tokens, temperature=temperature)
-        ):
-            typer.echo(chunk, nl=False)
-            parts.append(chunk)
-        typer.echo("")
-        history.append({"role": "assistant", "content": "".join(parts)})
+            history.append({"role": "assistant", "content": "".join(parts)})
+    finally:
+        if store is not None:
+            store.close()
 
 
-@app.command("serve", hidden=True)
-def serve_cmd() -> None:
-    """Start the local API (not part of this build)."""
-    _fail(
-        "the FastAPI service is not part of this build yet. This round delivers training, "
-        "checkpointing, evaluation and generation; the API and dashboard land in the next "
-        "round on the same foundation. See docs/ARCHITECTURE.md.",
-        code=2,
+@app.command("serve")
+def serve_cmd(
+    host: str = typer.Option("127.0.0.1", "--host", help="Loopback address only."),
+    port: int = typer.Option(8765, "--port", help="Port on the loopback address."),
+    set_password: bool = typer.Option(
+        False, "--set-password", help="Set or replace the service password, then exit."
+    ),
+    no_auth: bool = typer.Option(
+        False, "--no-auth", help="No password; loopback only, for local scripts."
+    ),
+    open_browser: bool = typer.Option(
+        False, "--open", help="Open the dashboard in a browser once it is up."
+    ),
+    tls_cert: Optional[str] = typer.Option(
+        None, "--tls-cert", help="PEM certificate; serves https together with --tls-key."
+    ),
+    tls_key: Optional[str] = typer.Option(
+        None, "--tls-key", help="PEM private key; serves https together with --tls-cert."
+    ),
+) -> None:
+    """Run the local API and dashboard, bound to 127.0.0.1."""
+    from graile.service.auth import Credentials
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        _fail(
+            f"refusing to bind {host}: the service is single-user and serves no remote "
+            "access. Keep it on 127.0.0.1 (reach it over an SSH tunnel if you need it "
+            "elsewhere)."
+        )
+    if bool(tls_cert) != bool(tls_key):
+        _fail("--tls-cert and --tls-key must be given together")
+    certificate = paths.resolve(tls_cert) if tls_cert else None
+    private_key = paths.resolve(tls_key) if tls_key else None
+    if certificate is not None and not certificate.exists():
+        _fail(f"TLS certificate not found: {certificate}")
+    if private_key is not None and not private_key.exists():
+        _fail(f"TLS private key not found: {private_key}")
+    scheme = "https" if certificate is not None else "http"
+    credentials = Credentials()
+    if set_password:
+        first = typer.prompt("new service password", hide_input=True)
+        second = typer.prompt("repeat it", hide_input=True)
+        if first != second:
+            _fail("the two passwords differ")
+        try:
+            credentials.set_password(first)
+        except (ValueError, RuntimeError) as exc:
+            _fail(str(exc))
+        _ok(f"password set in {credentials.path} (Argon2id hash, mode 0600)")
+        return
+    if not credentials.has_password() and not no_auth:
+        _fail(
+            "no service password is set. Run `graile serve --set-password` once, "
+            "or pass --no-auth for loopback-only scripts."
+        )
+    try:
+        import uvicorn
+
+        from graile.service.app import create_app, dashboard_dist
+    except ImportError as exc:
+        _fail(
+            f"the service needs fastapi, uvicorn and argon2-cffi ({exc}). "
+            "Run ./install.sh or install requirements-cpu.txt."
+        )
+    if not (dashboard_dist() / "index.html").exists():
+        _info(
+            "the dashboard is not built; the API still runs. Build it with: "
+            "cd frontend && npm install && npm run build"
+        )
+    application = create_app(require_auth=not no_auth, credentials=credentials)
+    _ok(
+        f"graile {__version__} on {scheme}://{host}:{port} "
+        f"(auth: {'off' if no_auth else 'password'}, bind: loopback)"
+    )
+    if open_browser:
+        import threading
+        import webbrowser
+
+        threading.Timer(
+            1.2, lambda: webbrowser.open(f"{scheme}://{host}:{port}/")
+        ).start()
+    uvicorn.run(
+        application,
+        host=host,
+        port=port,
+        log_level="info",
+        ssl_certfile=str(certificate) if certificate is not None else None,
+        ssl_keyfile=str(private_key) if private_key is not None else None,
     )
 
 
-@app.command("dashboard", hidden=True)
-def dashboard_cmd() -> None:
-    """Open the web dashboard (not part of this build)."""
-    _fail(
-        "the React dashboard is not part of this build yet; see docs/ARCHITECTURE.md for the "
-        "planned scope.",
-        code=2,
+@app.command("dashboard")
+def dashboard_cmd(
+    port: int = typer.Option(8765, "--port"),
+    tls_cert: Optional[str] = typer.Option(None, "--tls-cert"),
+    tls_key: Optional[str] = typer.Option(None, "--tls-key"),
+) -> None:
+    """Serve the API and open the React dashboard in a browser."""
+    serve_cmd(
+        host="127.0.0.1",
+        port=port,
+        set_password=False,
+        no_auth=False,
+        open_browser=True,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
     )
+
+
+@app.command("backup")
+def backup_cmd(
+    out: Optional[str] = typer.Option(None, "--out", help="Destination .db file."),
+) -> None:
+    """Write a consistent copy of the SQLite database."""
+    from graile.storage import db
+
+    written = db.backup(paths.resolve(out) if out else None)
+    _ok(f"backup: {written} ({written.stat().st_size / 1024**2:.1f} MB)")
+
+
+# --------------------------------------------------------------------------
+# memory
+# --------------------------------------------------------------------------
+@memory_app.command("add")
+def memory_add(
+    text: str = typer.Argument(..., help="The fact, preference or note to keep."),
+    kind: str = typer.Option("note", help="note | preference | fact | project"),
+    importance: float = typer.Option(0.5, "--importance", min=0.0, max=1.0),
+) -> None:
+    """Store one memory in the local database."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        try:
+            memory = store.add_memory(
+                text, kind=kind, importance=importance, source="cli"
+            )
+        except ValueError as exc:
+            _fail(str(exc))
+    _ok(
+        f"remembered #{memory['id']} ({memory['kind']}, "
+        f"importance {memory['importance']:.2f})"
+    )
+
+
+@memory_app.command("list")
+def memory_list(
+    limit: int = typer.Option(50, "--limit"),
+    kind: Optional[str] = typer.Option(None, "--kind"),
+) -> None:
+    """List stored memories, most important first."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        memories = store.list_memories(limit=limit, kind=kind)
+    if not memories:
+        _info("no memories yet; add one with `graile memory add ...`")
+        return
+    for memory in memories:
+        typer.echo(
+            f"  #{memory['id']:<5} {memory['kind']:<10} "
+            f"{memory['importance']:.2f}  {_one_line(memory['text'])}"
+        )
+
+
+@memory_app.command("search")
+def memory_search(
+    query: str = typer.Argument(..., help="Words to recall by."),
+    limit: int = typer.Option(6, "--limit"),
+) -> None:
+    """Recall memories that share words with the question."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        memories = store.search_memories(query, limit=limit)
+    if not memories:
+        _info("nothing recalled; the memory shares no words with that query")
+        return
+    for memory in memories:
+        typer.echo(
+            f"  {memory['score']:.3f}  {memory['kind']:<10} "
+            f"{_one_line(memory['text'])}"
+        )
+
+
+@memory_app.command("forget")
+def memory_forget(memory_id: int = typer.Argument(..., help="Memory id.")) -> None:
+    """Delete one memory."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        removed = store.forget_memory(memory_id)
+    if not removed:
+        _fail(f"no memory #{memory_id}")
+    _ok(f"forgot #{memory_id}")
+
+
+@memory_app.command("consolidate")
+def memory_consolidate(
+    conversation: Optional[int] = typer.Option(
+        None, "--conversation", help="Conversation id; default every long one."
+    ),
+    min_messages: int = typer.Option(4, "--min-messages"),
+) -> None:
+    """Fold a conversation into one memory (extractive, not a model summary)."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        if conversation is None:
+            memories = store.consolidate_all(min_messages=min_messages)
+        else:
+            memory = store.consolidate_conversation(conversation)
+            if memory is None:
+                _fail(f"conversation #{conversation} has too little to consolidate")
+            memories = [memory]
+    if not memories:
+        _info("nothing to consolidate; conversations are shorter than --min-messages")
+        return
+    for memory in memories:
+        _ok(f"memory #{memory['id']} from {memory['source']}")
+
+
+def _one_line(text: str, width: int = 90) -> str:
+    flattened = " ".join(text.split())
+    return flattened if len(flattened) <= width else flattened[: width - 1] + "…"
+
+
+# --------------------------------------------------------------------------
+# knowledge (retrieval index over your own files)
+# --------------------------------------------------------------------------
+@knowledge_app.command("ingest")
+def knowledge_ingest(
+    files: list[str] = typer.Argument(..., help="Files or directories to index."),
+) -> None:
+    """Index files into the local BM25 index. Nothing is filtered."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        for entry in files:
+            try:
+                written = store.ingest(paths.resolve(entry))
+            except FileNotFoundError as exc:
+                _fail(str(exc))
+            except ValueError as exc:
+                _fail(str(exc))
+            if not written:
+                _info(f"{entry}: no supported files found")
+                continue
+            _ok(
+                f"{entry}: {len(written)} documents, "
+                f"{sum(item['chunks'] for item in written)} passages indexed"
+            )
+        stats = store.knowledge_stats()
+    _info(
+        f"index: {stats['documents']} documents, {stats['chunks']} passages, "
+        f"{stats['unique_terms']} terms"
+    )
+
+
+@knowledge_app.command("list")
+def knowledge_list() -> None:
+    """List indexed documents."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        documents = store.documents()
+    if not documents:
+        _info("nothing indexed yet; use `graile knowledge ingest <path>`")
+        return
+    for document in documents:
+        typer.echo(
+            f"  #{document['id']:<5} {document['chunks']:>4} passages  "
+            f"{document['bytes'] / 1024:>8.1f} KB  {document['path']}"
+        )
+
+
+@knowledge_app.command("search")
+def knowledge_search(
+    query: str = typer.Argument(..., help="Words to search for."),
+    limit: int = typer.Option(6, "--limit"),
+) -> None:
+    """Search the index. BM25 ranks passages; nothing is rewritten."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        hits = store.search_knowledge(query, limit=limit)
+    if not hits:
+        _info("no passage matched; index something first or change the words")
+        return
+    for hit in hits:
+        typer.echo(f"  {hit['score']:.3f}  {hit['title']} #{hit['ordinal']}")
+        typer.echo(f"    {_one_line(hit['text'], width=100)}")
+
+
+@knowledge_app.command("evaluate")
+def knowledge_evaluate(
+    labels: str = typer.Option(..., "--labels", help="JSONL of question/source labels."),
+    limit: int = typer.Option(5, "--limit", help="How many passages to score per question."),
+) -> None:
+    """Measure recall@k and MRR on your labelled question set."""
+    from graile.knowledge.evaluate import evaluate_retrieval, load_labels
+    from graile.storage.store import Store
+
+    try:
+        labelled = load_labels(paths.resolve(labels))
+    except (FileNotFoundError, ValueError) as exc:
+        _fail(str(exc))
+    with Store() as store:
+        try:
+            report = evaluate_retrieval(store.knowledge, labelled, k=limit)
+        except ValueError as exc:
+            _fail(str(exc))
+    summary = {key: value for key, value in report.items() if key != "misses"}
+    typer.echo(json.dumps(summary, indent=2))
+    for miss in report["misses"]:
+        returned = ", ".join(miss["returned"]) or "nothing"
+        typer.echo(f"  miss: {miss['question']} -> {returned}")
+    _ok(
+        f"recall@{limit} {report['recall_at_k']:.1%}, MRR {report['mrr']:.3f} "
+        f"on {report['questions']} labelled questions"
+    )
+
+
+@knowledge_app.command("forget")
+def knowledge_forget(document_id: int = typer.Argument(..., help="Document id.")) -> None:
+    """Remove one document and its passages from the index."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        removed = store.forget_document(document_id)
+    if not removed:
+        _fail(f"no document #{document_id}")
+    _ok(f"removed document #{document_id} from the index")
+
+
+@knowledge_app.command("stats")
+def knowledge_stats() -> None:
+    """Show index counts."""
+    from graile.storage.store import Store
+
+    with Store() as store:
+        stats = store.knowledge_stats()
+    for key, value in stats.items():
+        typer.echo(f"  {key:<18} {value}")
 
 
 @app.command("presets")

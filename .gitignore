@@ -37,6 +37,10 @@ datasets/tokenized/*
 .graile-ci/
 .graile-test-home/
 
+# Node / React dashboard (built into frontend/dist, which `dist/` covers)
+frontend/node_modules/
+npm-debug.log*
+
 # Editor / OS
 .DS_Store
 *.swp
