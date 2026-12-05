@@ -1,0 +1,12 @@
+{
+  "name": "step-0006200",
+  "path": "/home/ubuntu/Graile/checkpoints/graile-0.5-20261205-110630/step-0006200.pt",
+  "step": 6200,
+  "tokens_seen": 101580800,
+  "created_at": 1796469151.0584316,
+  "size_bytes": 78201333,
+  "sha256": "8e53a86fddf48f93556e74ea8ae477f65c3beb75e9763662b1c5d4ff4d13abdb",
+  "val_loss": 0.22102315202355385,
+  "is_best": true,
+  "tags": []
+}
