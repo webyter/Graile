@@ -272,6 +272,22 @@ def load_checkpoint(path: str | Path, verify: bool = True) -> dict[str, Any]:
     return payload
 
 
+def validate_checkpoint_tokenizer(payload: dict[str, Any], tokenizer: Any) -> None:
+    """Reject tokenizers that cannot interpret a checkpoint's embedding rows."""
+    config = ModelConfig.from_dict(payload["model_config"], strict=False)
+    if tokenizer.vocab_size != config.vocab_size:
+        raise ValueError(
+            f"tokenizer vocabulary {tokenizer.vocab_size} does not match checkpoint "
+            f"vocabulary {config.vocab_size}"
+        )
+    tokenizer_info = payload.get("tokenizer")
+    expected_fingerprint = (
+        tokenizer_info.get("fingerprint") if isinstance(tokenizer_info, dict) else None
+    )
+    if expected_fingerprint and tokenizer.fingerprint() != expected_fingerprint:
+        raise ValueError("tokenizer fingerprint does not match checkpoint tokenizer")
+
+
 def set_active(run_dir: str | Path, checkpoint: str) -> Path:
     """Mark one checkpoint as the deployed model for inference."""
     directory = Path(run_dir)

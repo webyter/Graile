@@ -60,6 +60,9 @@ if (process.env.GRAILE_WITH_API === "1") {
     env: {
       GRAILE_LOG_LEVEL: process.env.GRAILE_LOG_LEVEL || "info",
       OMP_NUM_THREADS: process.env.OMP_NUM_THREADS || "4",
+      GRAILE_CHAT_BACKEND: process.env.GRAILE_CHAT_BACKEND || "graile",
+      GRAILE_PRETRAINED_MODEL_ID: process.env.GRAILE_PRETRAINED_MODEL_ID || "",
+      GRAILE_PRETRAINED_REVISION: process.env.GRAILE_PRETRAINED_REVISION || "",
     },
   });
 }

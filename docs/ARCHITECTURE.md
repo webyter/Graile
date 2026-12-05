@@ -199,7 +199,7 @@ runtime cannot be verified here would be an untested claim, not a feature.
 
 Okapi BM25 over words, with the inverted index and the passages in SQLite.
 Lexical, not neural, and that is a constraint rather than an oversight: no
-pretrained embedding model is part of this project, and a randomly
+pretrained embedding model is part of the student, and a randomly
 initialised transformer produces vectors worse than words for finding a passage
 that mentions a term. Words rather than BPE tokens, because term frequency
 needs word granularity; chunks never overlap, so one answer cannot arrive
@@ -270,7 +270,9 @@ set, not a benchmark, and the docs say so.
 
 ## 5. What is deliberately not here
 
-* No external model, API, or pretrained weights, at any layer.
+* No external model, API, or pretrained weights are part of the student. An
+  optional teacher is used only when explicitly selected for data generation
+  or comparison; normal inference is local and student-only.
 * No execution of model-generated code. When a harness is added it must default
   to off, run with resource limits, and have no network or filesystem access
   beyond a scratch directory.

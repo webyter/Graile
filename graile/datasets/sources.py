@@ -73,7 +73,7 @@ SOURCES: dict[str, DatasetSource] = {
             "/resolve/main/20231101.en/train-00005-of-00041.parquet"
         ),
         size_bytes=243_974_056,
-        sha256="220d31bb222ba2d449c8457336229a2b7a89db3e28b24bfcb3a9bb3e52c6c8d",
+        sha256="220d31bb222ba2d449c845733622a6a2b7a89db3e28b24bfcb3a9bb3e52c6c8d",
         license="CC-BY-SA-3.0 / GFDL",
         description=(
             "One shard (1/41) of the 2023-11-01 English Wikipedia dump as cleaned parquet."

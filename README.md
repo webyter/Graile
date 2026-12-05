@@ -1,9 +1,9 @@
 # Graile
 
-Graile is a local language-model project that trains its own transformer from
-randomly initialised weights. No pretrained checkpoints, no hosted inference, no
-API keys: you supply text, Graile learns a tokenizer, trains on the data, and
-generates from the weights it produced.
+Graile's student is a local language model trained from randomly initialised
+weights. Normal inference uses that student; an optional, separately configured
+teacher can help generate training examples or provide explicit comparisons.
+The student does not depend on the teacher or a hosted inference API at runtime.
 
 This repository is the working slice of that system: tokenizer, model,
 training loop with real checkpoint/resume, streaming generation, evaluation,
@@ -11,9 +11,8 @@ a CLI, a local FastAPI service with password auth, a SQLite database that
 keeps runs, conversations and memories, a BM25 retrieval index over your own
 files, and a React dashboard over the same API.
 
-**Start here:** `./install.sh && ./scripts/smoke_train.sh` trains a model with
-no downloads; `graile serve --set-password && graile serve` serves the API and
-the dashboard on `http://127.0.0.1:8765`.
+**Start here:** `./setup.sh` installs dependencies and builds the dashboard.
+Run `./train.sh /path/to/texts` to prepare your own corpus and train a model.
 
 ## What this build actually does
 
@@ -31,7 +30,7 @@ the dashboard on `http://127.0.0.1:8765`.
 | Evaluation reports (loss, perplexity, continuation agreement, repetition, throughput) | works |
 | Task sets: arithmetic, code fragments, instruction following, exact-match scoring, contamination check | works |
 | CLI, hardware detection/benchmark, INT8 comparison | works |
-| FastAPI service: loopback bind, Argon2id password, cookies, CSRF, rate limits; TLS behind `--tls-cert/--tls-key` (handshake unverified) | works |
+| FastAPI service: loopback by default; remote bind requires explicit opt-in, TLS, and password auth | works |
 | SQLite storage: runs, metrics, conversations, memories, backups, migrations | works |
 | Retrieval: BM25 index over your own files, recalls memories into the prompt, recall@k/MRR on a labelled set | works |
 | Memory consolidation: a conversation folded into one memory (extractive) | works |
@@ -43,10 +42,10 @@ it end to end.
 
 ## Requirements
 
-* Python 3.10 or newer
+* Python 3.10–3.12 (the pinned PyTorch version does not support Python 3.13+)
 * No GPU required. CPU training is the default profile.
-* Optional: an NVIDIA GPU with a CUDA-capable torch wheel (`--gpu` install).
-* Optional: Node 20 to build the dashboard (`cd frontend && npm install`).
+* Optional: an NVIDIA GPU with a CUDA-capable torch wheel (`./setup.sh --gpu`).
+* Optional: Node.js 20+ and npm to build the dashboard.
 * Debian-based Linux is the reference platform; macOS and other Linux
   distributions work. Windows is untested.
 
@@ -54,73 +53,155 @@ it end to end.
 
 ```bash
 git clone <your-fork> Graile && cd Graile
-./install.sh          # CPU profile (default)
-./install.sh --gpu    # CUDA profile, only if nvidia-smi works
+./setup.sh          # install CPU dependencies and build the dashboard
+./setup.sh --gpu    # CUDA profile, only if nvidia-smi works
 ```
 
-`install.sh` creates `.venv`, installs pinned dependencies, and runs
-`graile hardware detect`. It never installs CUDA packages on a CPU-only machine.
+`setup.sh` creates `.venv`, installs pinned dependencies, detects hardware, and
+builds the dashboard when Node.js/npm are available. It never installs CUDA
+packages unless `--gpu` is requested.
 
-## Five-minute smoke run (fully offline, no downloads)
+## Train
 
 ```bash
-./scripts/smoke_train.sh
+./train.sh --offline /path/to/your/text-files my-model 1000
 ```
 
-That trains a 2400-token vocabulary on the bundled corpus, prepares a dataset,
-trains ~120 steps, and generates text. Everything it produces lands under
-`checkpoints/`, `datasets/` and `models/`.
+Offline mode accepts a local text file or directory, prepares and tokenizes it,
+then trains locally. Once dependencies and the corpus are present, this mode
+does not need network access. The run name and step count are optional; the
+default is 1,000 steps with an automatically generated run name. Model size is
+selected to match the trained tokenizer vocabulary.
 
-The same pipeline by hand:
+Online mode downloads an approved, checksum-verified source, then trains it
+locally. `--confirm` explicitly acknowledges the source download and licence:
 
 ```bash
-graile tokenizer train tests/fixtures/seed_corpus.txt --vocab-size 2400 \
-    --out models/smoke/tokenizer.json
-graile dataset prepare smoke --input tests/fixtures/seed_corpus.txt
-graile dataset tokenize smoke --split all
-graile model create --name smoke --preset mini-s --vocab-size 2400 \
-    --layers 3 --d-model 96 --heads 4 --kv-heads 2 --d-ff 256 --context 128
-graile train pretrain --config configs/smoke.yaml --dataset smoke --run-name smoke
-graile generate --run smoke --prompt "The river" --max-tokens 40
+./.venv/bin/graile dataset list
+./train.sh --online tinystories-valid --confirm tinystories 1000
 ```
 
-## Training a real model
+The online source must be fetched while connected; after that, its local copy
+can also be trained offline with `./train.sh --offline datasets/raw/tinystories-valid`.
+The original positional form, `./train.sh CORPUS_PATH [RUN_NAME] [STEPS]`, remains
+available as an offline alias.
 
-The first real target is `mini`: about 10.2M parameters, 16k vocabulary, 512
-tokens of context. On a laptop CPU expect a few thousand tokens per second;
-`graile hardware benchmark` measures your machine rather than guessing.
+Check progress and sample output with:
 
 ```bash
-# 1. data (downloads require --confirm and are checksum-verified)
-graile dataset list
-graile dataset fetch tinystories-valid --confirm
-
-# 2. tokenizer over the prepared text
-graile dataset prepare tinystories-valid
-graile tokenizer train tinystories-valid --vocab-size 16384 \
-    --out models/tokenizer.json
-
-# 3. tokenised shards (memory-mapped, never fully loaded)
-graile dataset tokenize tinystories-valid --split all
-
-# 4. train
-graile train pretrain --config configs/mini.yaml --dataset tinystories-valid \
-    --run-name mini
-
-# 5. control it from another terminal
-graile train status --run mini
-graile train pause  --run mini     # checkpoint at the next step boundary
-graile train resume --run mini --steps 6000
-
-# 6. evaluate and generate
-graile evaluate --run mini --dataset tinystories-valid
-graile generate --run mini --prompt "Once upon a time"
-graile chat   --run mini
+.venv/bin/graile train status --run my-model
+.venv/bin/graile generate --run my-model --prompt "Once upon a time"
 ```
 
-Configurations live in `configs/`: `smoke.yaml` (minutes), `mini-s.yaml` (~1.8M
-parameters), `mini.yaml` (~10M). `graile presets` lists every size target up to
-`max` (3B+); larger presets are configuration targets, not trained here.
+All outputs are kept under `datasets/`, `models/`, and `checkpoints`. Use a
+substantial corpus for useful training. Advanced users can still use
+`graile train pretrain` directly with a custom YAML in `configs/`.
+
+Prepared JSONL datasets can also be trained without writing a tokenized shard.
+This keeps only document offsets in memory and tokenizes sampled documents on
+demand; the prepared train/validation files must remain unchanged to resume:
+
+```bash
+.venv/bin/graile train stream --dataset my-dataset \
+  --config configs/my-config.yaml \
+  --tokenizer models/my-model/tokenizer.json \
+  --steps 1000 --run-name my-stream-run
+```
+
+Resume that run with:
+
+```bash
+.venv/bin/graile train stream --run my-stream-run --steps 2000
+```
+
+This is local-file streaming after dataset preparation, not training directly
+from an unverified network response.
+
+To continue a checkpoint on new prepared data, provide a tokenized replay
+dataset. This creates a gated candidate and never activates it automatically:
+
+```bash
+.venv/bin/graile train stream --dataset new-dataset \
+  --from-checkpoint checkpoints/my-model/final.pt \
+  --replay-dataset my-replay-dataset \
+  --steps 1000
+```
+
+## Learning from ratings
+
+Normal chat uses the from-scratch Graile student and does not load Qwen. An
+explicitly configured teacher can generate training examples. Select
+`GRAILE_TEACHER_BACKEND` (`transformers`, `ollama`, `openai-compatible`, or
+`llama.cpp`) and set `GRAILE_TEACHER_MODEL_ID`; HTTP backends also need
+`GRAILE_TEACHER_BASE_URL`. Set `GRAILE_TEACHER_API_KEY_ENV` to the *name* of an
+environment variable containing a key when the server requires authentication.
+Credentials are not stored in the dataset or cache. Run a connection check and
+generate a validated, resumable JSONL dataset with:
+
+```bash
+set -a; . ./.env; set +a
+.venv/bin/graile teacher test
+.venv/bin/graile dataset generate --count 100 \
+  --out datasets/processed/teacher-instructions.jsonl
+```
+
+Generation writes durable progress to a sibling `.partial` file, caches
+responses locally, deduplicates examples, and checks each example with the
+instruction-data quality validator. A JSON manifest records the output digest,
+category statistics, and teacher backend/model/revision. A resume refuses to
+mix different category schedules or teacher model configurations. Re-running
+with the same settings continues toward the requested total. Qwen (or another
+teacher) is only a data source; ordinary Graile inference does not load it. For an explicit comparison,
+set `GRAILE_CHAT_BACKEND=pretrained` and configure
+`GRAILE_PRETRAINED_MODEL_ID`; pass `--backend pretrained` for one-off CLI use.
+Student checkpoints are selected only from an explicitly activated run or a
+run named by the caller.
+
+To direct SFT toward measured weaknesses, write a fixed-task report and pass it
+to instruction training. The report's arithmetic, code, and instruction
+accuracies increase sampling for the matching mathematics, programming, and
+instruction-following categories. Instruction rows must include category
+labels that match at least one report category; training now errors rather than
+silently ignoring weights when they do not. Category-labeled data is also split
+so each eligible category contributes held-out examples. SFT defaults to 5,000
+steps after the starting checkpoint; use `--steps` to tune the budget:
+
+```bash
+.venv/bin/graile tasks --out datasets/evaluation/tasks.json
+.venv/bin/graile train instruct --data datasets/processed/teacher-instructions.jsonl \
+  --checkpoint checkpoints/active/final.pt --weakness-report datasets/evaluation/tasks.json
+```
+
+This changes training-example sampling only; it does not change model weights
+until an explicit training command runs, and it does not treat the small task
+suite as a broad capability benchmark.
+
+Chat also routes bounded arithmetic, common length/mass/time/volume/temperature
+conversions, and explicit ISO date arithmetic to deterministic local tools. It
+can report the local clock with its timezone offset. The API marks successful
+tool results as verified; invalid dates and unknown or incompatible units are
+reported as unverified errors rather than guessed. These are tool capabilities,
+not learned student skills.
+
+Use **Like** and **Unlike** on assistant replies in Chat. Ratings are stored
+locally. A DPO preference pair is created only when the same prompt has both a
+liked and an unliked, different response; a rating alone does not immediately
+change model weights. Export the ready pairs and train a separate preference run:
+
+```bash
+.venv/bin/graile feedback export --overwrite
+.venv/bin/graile train preference \
+  --pairs datasets/processed/feedback-preferences.jsonl \
+  --checkpoint checkpoints/my-model/step-000100.pt \
+  --steps 40 \
+  --run-name my-model-preferences
+```
+
+The export is `datasets/processed/feedback-preferences.jsonl`. Replace the
+sample checkpoint path with the checkpoint for the model that produced the
+responses. DPO inherits its architecture and tokenizer and creates a separate
+run; evaluate it before explicitly activating it. Useful preference training
+requires both enough matched ratings and a trained base checkpoint.
 
 ### Pinned data sources
 
@@ -137,50 +218,49 @@ Import your own files with `graile dataset import <name> <path>...`.
 
 ## Preference training (stage F)
 
-```bash
-# pairs.jsonl, one object per line
-{"prompt": "The river was", "chosen": "quiet in the morning.", "rejected": "LOUD LOUD LOUD."}
-{"prompt": "The function returns", "chosen": "the number of tokens read.", "rejected": "a value."}
-
-graile train preference --checkpoint checkpoints/smoke-*/step-0000120.pt \
-    --pairs pairs.jsonl --steps 40 --beta 0.1
-```
+Preference training requires a real trained checkpoint and a JSONL file of
+human preference records with `prompt`, `chosen`, and `rejected` fields. Run
+`graile train preference --help` for options.
 
 The objective is DPO: the policy's margin between chosen and rejected is pushed
 above the frozen reference's margin, scored on answer tokens only. No reward
 model, no sampling loop, no sandbox - that is why it runs on the same CPU as
 the rest of the project. A run writes its own checkpoint with `preference`
 metadata and does not promote itself; `graile model activate` is the explicit
-step. The test uses four synthetic pairs, so it proves the code runs, not that
-DPO improves a real model.
+step.
 
 ## Task sets and contamination
 
-```bash
-graile tasks --run mini --set all
-graile tasks --run mini --contamination smoke
-```
-
 Nine fixed prompts in three sets: arithmetic (an exact first-word answer),
 code (a required fragment such as `def add(` - generated code is never
-executed) and instruction following (a one-word answer). The score is a count of
-exact matches over fixed prompts, so it is comparable between checkpoints and
-between runs. `--contamination` compares token n-grams of every prompt with a
-prepared dataset and fails when a prompt already appears there: a contaminated
-prompt is not held out, whatever it scores.
+executed) and instruction following (a one-word answer). Teacher-data
+validation syntax-checks fenced Python but does not execute it. The score is a
+count of exact matches over fixed prompts, so it is comparable between
+checkpoints and between runs. `--contamination` compares token n-grams of every
+prompt with a prepared dataset and fails when a prompt already appears there:
+a contaminated prompt is not held out, whatever it scores.
+`graile tasks --out report.json` writes per-set metrics tied to the evaluated
+checkpoint; pass the report to
+`graile train instruct --weakness-report report.json --checkpoint <same-file>`
+to upweight matching weak data categories. Weakness-weighted SFT requires
+matching category labels in the instruction JSONL. Run `graile tasks --help`
+for options. Use an actual trained run and prepared dataset when checking
+contamination.
 
 ## Command overview
 
 ```
 graile hardware  detect | benchmark
-graile dataset   list | fetch | import | prepare | tokenize | validate
+graile dataset   list | fetch | import | prepare | tokenize | validate | generate
 graile tokenizer train | inspect
+graile teacher   test
 graile model     create | inspect | list | export | import | activate | rollback
 graile train     pretrain | resume | instruct | continual | preference | pause | stop | status
+graile feedback  export
 graile memory    add | list | search | consolidate | forget
 graile knowledge ingest | list | search | evaluate | forget | stats
 graile evaluate | benchmark | generate | chat | presets | serve | dashboard | backup
-graile tasks     --set arithmetic|code|instruction|all [--contamination <dataset>]
+graile tasks     --set arithmetic|code|instruction|all [--contamination <dataset>] [--out <file>]
 ```
 
 ## Serve it locally
@@ -239,9 +319,9 @@ ships here, so the number describes your corpus and your questions.
 ## Portable packages
 
 ```bash
-graile model export --run mini --package mini.graile          # run this model
-graile model export --run mini --package train.graile --include-training
-graile model import mini.graile --name mini
+graile model export --run low --package low.graile             # run this model
+graile model export --run low --package train.graile --include-training
+graile model import low.graile --name low
 ```
 
 A package is one zip: `weights.safetensors`, `config.json`, `tokenizer.json`,
@@ -305,8 +385,8 @@ BM25 index; `graile/service/` is the FastAPI app and its auth;
 
 ## Safety and scope
 
-* Graile binds nothing but `127.0.0.1`; inference, training and the service are
-  local.
+* Graile binds to `127.0.0.1` by default. Remote service access requires
+  explicit opt-in, TLS, and password authentication.
 * The service authenticates one password with Argon2id, keeps sessions in the
   database, requires a CSRF header on every write, and rate limits sign-in.
 * Checkpoints are loaded with `weights_only=True` after SHA-256 verification.
@@ -322,7 +402,7 @@ BM25 index; `graile/service/` is the FastAPI app and its auth;
 ```
 graile/          library: architecture, tokenizer, datasets, training, inference, evaluation,
                  storage (SQLite), knowledge (BM25), service (FastAPI), packaging
-configs/         experiment YAML (smoke, mini-s, mini)
+configs/         experiment YAML (smoke, low)
 frontend/        React + TypeScript dashboard (Vite), built into frontend/dist
 tests/           unit + integration tests, bundled corpus
 scripts/         local_test.sh, smoke_train.sh

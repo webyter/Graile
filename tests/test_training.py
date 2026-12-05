@@ -64,9 +64,19 @@ def test_scheduler_shape():
         CosineScheduler(base_lr=1.0, warmup_steps=20, max_steps=10)
 
 
+def test_scheduler_can_start_at_a_resumed_global_step():
+    scheduler = CosineScheduler(
+        base_lr=1.0, warmup_steps=2, max_steps=14, min_lr_ratio=0.1, start_step=10
+    )
+    assert scheduler.lr_at(10) == pytest.approx(0.5)
+    assert scheduler.lr_at(11) == pytest.approx(1.0)
+    assert scheduler.lr_at(13) == pytest.approx(0.55)
+    assert scheduler.lr_at(14) == pytest.approx(0.1, abs=1e-6)
+
+
 def test_optimizer_groups():
     config = TrainConfig()
-    model = GraileLM(get_preset("mini-s"))
+    model = GraileLM(get_preset("low"))
     optimizer = build_optimizer(model, config)
     decay_names, no_decay_names = decay_parameter_names(model)
     assert decay_names and no_decay_names
@@ -89,6 +99,33 @@ def test_training_reduces_loss(tiny_config, token_shard, tmp_path):
     evaluated = [record for record in records if record.get("event") == "eval"]
     assert evaluated and evaluated[-1]["val_loss"] > 0
     assert perplexity(evaluated[-1]["val_loss"]) > 1.0
+    checkpoint = latest_checkpoint(tmp_path / "run")
+    assert checkpoint is not None
+    from graile.training.checkpoint import load_checkpoint
+
+    payload = load_checkpoint(checkpoint)
+    assert payload["val_loss"] == pytest.approx(evaluated[-1]["val_loss"])
+    sidecar = json.loads(checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["val_loss"] == pytest.approx(evaluated[-1]["val_loss"])
+
+
+def test_training_saves_checkpoint_at_final_step(tiny_config, token_shard, tmp_path):
+    run_dir = tmp_path / "run"
+    trainer = _trainer(
+        tiny_config,
+        token_shard,
+        run_dir,
+        max_steps=11,
+        eval_interval=20,
+        save_interval=10,
+    )
+    summary = trainer.train()
+    checkpoint = latest_checkpoint(run_dir)
+    assert checkpoint is not None
+    from graile.training.checkpoint import load_checkpoint
+
+    assert summary["checkpoint"] == "final"
+    assert load_checkpoint(checkpoint)["step"] == 11
 
 
 def test_pause_request_stops_at_step_boundary(tiny_config, token_shard, tmp_path):
@@ -114,9 +151,213 @@ def test_resume_restores_progress(tiny_config, token_shard, tmp_path):
     )
     assert second.step == 6
     assert second.tokens_seen == 6 * 4 * 32
+    assert second.last_val_loss == pytest.approx(first.last_val_loss)
+    assert second.scheduler.max_steps == 12
     summary = second.train()
     assert summary["steps"] == 12
     assert summary["best_val_loss"] is not None
+
+
+def test_new_run_fork_restarts_schedule_from_checkpoint(
+    tiny_config, token_shard, tmp_path
+):
+    source_dir = tmp_path / "source"
+    first = _trainer(tiny_config, token_shard, source_dir, max_steps=6, eval_interval=6)
+    first.train()
+    checkpoint = latest_checkpoint(source_dir)
+    assert checkpoint is not None
+    assert first.optimizer.state
+
+    fork = _trainer(
+        tiny_config,
+        token_shard,
+        tmp_path / "candidate",
+        max_steps=10,
+        warmup_steps=2,
+        resume_from=checkpoint,
+    )
+
+    assert fork.step == 6
+    assert fork.scheduler.start_step == 6
+    assert fork.scheduler.lr_at(6) == pytest.approx(fork.train_config.lr / 2)
+    assert fork.best_val_loss is None
+    assert not fork.optimizer.state
+
+
+def test_new_stage_resets_schedule_and_data_sampler(
+    tiny_config, token_shard, tokenizer, tmp_path
+):
+    from graile.training.supervised import SFTBatchSource
+
+    tiny_config.max_seq_len = 128
+    run_dir = tmp_path / "pretrain"
+    first = _trainer(tiny_config, token_shard, run_dir, max_steps=4, eval_interval=4)
+    first.train()
+    checkpoint = latest_checkpoint(run_dir)
+    assert checkpoint is not None
+
+    examples = [
+        [
+            {"role": "user", "content": "What is 2 plus 2?"},
+            {"role": "assistant", "content": "4."},
+        ],
+        [
+            {"role": "user", "content": "What is 3 plus 5?"},
+            {"role": "assistant", "content": "8."},
+        ],
+    ]
+    train_source = SFTBatchSource(examples, tokenizer, seq_len=128)
+    val_source = SFTBatchSource(examples, tokenizer, seq_len=128, seed=1)
+    trainer = Trainer(
+        model=GraileLM(tiny_config),
+        model_config=tiny_config,
+        train_config=_config(max_steps=6, seq_len=128, warmup_steps=1, lr=1e-4),
+        train_source=train_source,
+        val_source=val_source,
+        run_dir=tmp_path / "instruction",
+        dataset_info={"kind": "instruction"},
+        device="cpu",
+        resume_from=checkpoint,
+    )
+
+    assert trainer.step == 4
+    assert trainer.scheduler.start_step == 4
+    assert trainer.scheduler.lr_at(4) == pytest.approx(1e-4)
+    assert trainer.best_val_loss is None
+    assert trainer.train()["steps"] == 6
+
+
+def test_instruction_split_preserves_category_coverage():
+    from graile.training.supervised import split_examples
+
+    examples = []
+    categories = []
+    for category in ("language", "mathematics", "programming", "logic"):
+        for index in range(8):
+            examples.append(
+                [
+                    {"role": "user", "content": f"Question {category} {index}"},
+                    {"role": "assistant", "content": f"Answer {category} {index}"},
+                ]
+            )
+            categories.append(category)
+
+    train, validation = split_examples(examples, 0.1, categories=categories)
+    val_categories = {example[0]["content"].split()[1] for example in validation}
+    train_categories = {example[0]["content"].split()[1] for example in train}
+
+    assert len(validation) == 4
+    assert val_categories == {"language", "mathematics", "programming", "logic"}
+    assert train_categories == val_categories
+    assert len(train) + len(validation) == len(examples)
+
+
+def test_weakness_report_weights_sft_sampling_by_category(tokenizer):
+    from graile.training.supervised import (
+        SFTBatchSource,
+        category_weights_from_report,
+    )
+
+    weights = category_weights_from_report(
+        [
+            {"set": "arithmetic", "accuracy": 0.0},
+            {"set": "code", "accuracy": 1.0},
+        ]
+    )
+    examples = [
+        [
+            {"role": "user", "content": f"math question {index}"},
+            {"role": "assistant", "content": f"math answer {index}"},
+        ]
+        for index in range(1)
+    ] + [
+        [
+            {"role": "user", "content": f"code question {index}"},
+            {"role": "assistant", "content": f"code answer {index}"},
+        ]
+        for index in range(3)
+    ]
+    source = SFTBatchSource(
+        examples,
+        tokenizer,
+        seq_len=128,
+        categories=["mathematics", "programming", "programming", "programming"],
+        category_weights=weights,
+    )
+    math_probability = source.sampling_probabilities[0]
+    code_probability = sum(source.sampling_probabilities[1:])
+    assert math_probability == pytest.approx(0.8)
+    assert code_probability == pytest.approx(0.2)
+    with pytest.raises(ValueError, match="different category weights"):
+        source.load_state_dict(
+            {"kind": "sft", "category_weights": {"mathematics": 1.0}}
+        )
+
+
+def test_weakness_report_rejects_invalid_accuracy():
+    from graile.training.supervised import category_weights_from_report
+
+    with pytest.raises(ValueError, match=r"\[0, 1\]"):
+        category_weights_from_report({"mathematics": 1.5})
+
+
+def test_checkpoint_tokenizer_validation_checks_vocab_and_fingerprint(tiny_config):
+    from graile.training.checkpoint import validate_checkpoint_tokenizer
+
+    class TokenizerStub:
+        def __init__(self, vocab_size, fingerprint):
+            self.vocab_size = vocab_size
+            self._fingerprint = fingerprint
+
+        def fingerprint(self):
+            return self._fingerprint
+
+    payload = {
+        "model_config": tiny_config.to_dict(),
+        "tokenizer": {"fingerprint": "matching-fingerprint"},
+    }
+
+    validate_checkpoint_tokenizer(
+        payload, TokenizerStub(tiny_config.vocab_size, "matching-fingerprint")
+    )
+    with pytest.raises(ValueError, match="vocabulary"):
+        validate_checkpoint_tokenizer(
+            payload, TokenizerStub(tiny_config.vocab_size - 1, "matching-fingerprint")
+        )
+    with pytest.raises(ValueError, match="fingerprint"):
+        validate_checkpoint_tokenizer(
+            payload, TokenizerStub(tiny_config.vocab_size, "wrong-fingerprint")
+        )
+
+
+@pytest.mark.parametrize(
+    ("category", "message"),
+    [(None, "requires a category field"), ("knowledge", "categories match")],
+)
+def test_weakness_weighting_rejects_unmatched_dataset_categories(
+    category, message, tiny_config, tokenizer, tmp_path
+):
+    from graile.training.supervised import train_instruct
+
+    record = {
+        "messages": [
+            {"role": "user", "content": "Say hello."},
+            {"role": "assistant", "content": "Hello."},
+        ]
+    }
+    if category is not None:
+        record["category"] = category
+    dataset = tmp_path / "uncategorized.jsonl"
+    dataset.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        train_instruct(
+            dataset,
+            tiny_config,
+            _config(),
+            tokenizer,
+            category_weights={"mathematics": 2.0},
+        )
 
 
 def test_metrics_summary(tiny_config, token_shard, tmp_path):

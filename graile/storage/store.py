@@ -317,7 +317,9 @@ class Store:
                 return None
             messages = list(
                 self.conn.execute(
-                    "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id",
+                    "SELECT m.*, r.rating FROM messages m "
+                    "LEFT JOIN response_ratings r ON r.assistant_message_id = m.id "
+                    "WHERE m.conversation_id = ? ORDER BY m.id",
                     (int(conversation_id),),
                 )
             )
@@ -334,6 +336,7 @@ class Store:
                     "content": str(message["content"]),
                     "tokens": int(message["tokens"]),
                     "created_at": float(message["created_at"]),
+                    "rating": int(message["rating"]) if message["rating"] is not None else None,
                 }
                 for message in messages
             ],
@@ -386,6 +389,126 @@ class Store:
                 "DELETE FROM conversations WHERE id = ?", (int(conversation_id),)
             )
         return cursor.rowcount > 0
+
+    def rate_response(
+        self, conversation_id: int, assistant_message_id: int, rating: int
+    ) -> dict[str, Any] | None:
+        if rating not in (-1, 1):
+            raise ValueError("rating must be 1 (like) or -1 (unlike)")
+        with self._lock:
+            assistant = self.conn.execute(
+                "SELECT content FROM messages "
+                "WHERE id = ? AND conversation_id = ? AND role = 'assistant'",
+                (int(assistant_message_id), int(conversation_id)),
+            ).fetchone()
+            if assistant is None:
+                return None
+            prompt = self.conn.execute(
+                "SELECT content FROM messages "
+                "WHERE conversation_id = ? AND id < ? AND role = 'user' "
+                "ORDER BY id DESC LIMIT 1",
+                (int(conversation_id), int(assistant_message_id)),
+            ).fetchone()
+            if prompt is None:
+                raise ValueError("the assistant reply has no preceding user message")
+
+            now = _now()
+            self.conn.execute(
+                "INSERT INTO response_ratings "
+                "(conversation_id, assistant_message_id, prompt, response, rating, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(assistant_message_id) DO UPDATE SET "
+                "prompt = excluded.prompt, response = excluded.response, "
+                "rating = excluded.rating, updated_at = excluded.updated_at",
+                (
+                    int(conversation_id),
+                    int(assistant_message_id),
+                    str(prompt["content"]),
+                    str(assistant["content"]),
+                    int(rating),
+                    now,
+                    now,
+                ),
+            )
+            row = self.conn.execute(
+                "SELECT id, created_at, updated_at FROM response_ratings "
+                "WHERE assistant_message_id = ?",
+                (int(assistant_message_id),),
+            ).fetchone()
+        return {
+            "id": int(row["id"]),
+            "conversation_id": int(conversation_id),
+            "assistant_message_id": int(assistant_message_id),
+            "rating": int(rating),
+            "created_at": float(row["created_at"]),
+            "updated_at": float(row["updated_at"]),
+        }
+
+    def feedback_ratings(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = list(
+                self.conn.execute(
+                    "SELECT id, conversation_id, assistant_message_id, prompt, response, "
+                    "rating, created_at, updated_at FROM response_ratings ORDER BY id"
+                )
+            )
+        return [
+            {
+                "id": int(row["id"]),
+                "conversation_id": int(row["conversation_id"]),
+                "assistant_message_id": int(row["assistant_message_id"]),
+                "prompt": str(row["prompt"]),
+                "response": str(row["response"]),
+                "rating": int(row["rating"]),
+                "created_at": float(row["created_at"]),
+                "updated_at": float(row["updated_at"]),
+            }
+            for row in rows
+        ]
+
+    def preference_pairs(self) -> list[dict[str, Any]]:
+        groups: dict[str, dict[str, Any]] = {}
+        for item in self.feedback_ratings():
+            prompt = " ".join(str(item["prompt"]).split())
+            key = prompt.casefold()
+            group = groups.setdefault(key, {"prompt": prompt, "likes": [], "unlikes": []})
+            bucket = "likes" if item["rating"] == 1 else "unlikes"
+            group[bucket].append(item)
+
+        pairs: list[dict[str, Any]] = []
+        for group in groups.values():
+            unlikes = list(group["unlikes"])
+            for liked in group["likes"]:
+                rejected_index = next(
+                    (
+                        index
+                        for index, unliked in enumerate(unlikes)
+                        if str(unliked["response"]).strip()
+                        != str(liked["response"]).strip()
+                    ),
+                    None,
+                )
+                if rejected_index is None:
+                    continue
+                unliked = unlikes.pop(rejected_index)
+                pairs.append(
+                    {
+                        "prompt": group["prompt"],
+                        "chosen": str(liked["response"]),
+                        "rejected": str(unliked["response"]),
+                        "liked_message_id": int(liked["assistant_message_id"]),
+                        "unliked_message_id": int(unliked["assistant_message_id"]),
+                    }
+                )
+        return pairs
+
+    def feedback_summary(self) -> dict[str, int]:
+        ratings = self.feedback_ratings()
+        return {
+            "likes": sum(item["rating"] == 1 for item in ratings),
+            "unlikes": sum(item["rating"] == -1 for item in ratings),
+            "pairs_ready": len(self.preference_pairs()),
+        }
 
     # -- memories -----------------------------------------------------------
     def add_memory(

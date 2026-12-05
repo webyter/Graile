@@ -251,6 +251,7 @@ class Trainer:
         self.step = 0
         self.tokens_seen = 0
         self.best_val_loss: float | None = None
+        self.last_val_loss: float | None = None
         self.bad_evals = 0
         self.last_loss: float | None = None
         self.nonfinite_steps = 0
@@ -410,6 +411,7 @@ class Trainer:
         if not losses:
             return {}
         mean = sum(losses) / len(losses)
+        self.last_val_loss = mean
         return {
             "val_loss": mean,
             "val_perplexity": perplexity(mean),
@@ -431,6 +433,7 @@ class Trainer:
             "step": self.step,
             "tokens_seen": self.tokens_seen,
             "best_val_loss": self.best_val_loss,
+            "val_loss": self.last_val_loss,
             "last_loss": self.last_loss,
             "micro_batch_size": self.micro_batch_size,
             "tokenizer": self.tokenizer_info,
@@ -469,35 +472,56 @@ class Trainer:
                 f"{cfg.fingerprint()} != {self.model_config.fingerprint()}"
             )
         self.model.load_state_dict(payload["model_state"])
-        self.optimizer.load_state_dict(payload["optimizer"])
-        if payload.get("scheduler"):
+        previous_dataset = payload.get("dataset") or {}
+        previous_stage = previous_dataset.get("kind", "pretrain")
+        current_stage = self.dataset_info.get("kind", previous_stage)
+        stage_changed = current_stage != previous_stage
+        same_run = self.run_dir.resolve() == Path(path).resolve().parent
+        continue_run = same_run and not stage_changed
+        if continue_run:
+            self.optimizer.load_state_dict(payload["optimizer"])
+        if continue_run and payload.get("scheduler"):
             self.scheduler.load_state_dict(payload["scheduler"])
-        if payload.get("scaler") and self.scaler.is_enabled():
-            self.scaler.load_state_dict(payload["scaler"])
+            self.scheduler.base_lr = self.train_config.lr
+            self.scheduler.warmup_steps = self.train_config.warmup_steps
+            self.scheduler.max_steps = self.train_config.max_steps
+            self.scheduler.min_lr = self.train_config.lr * self.train_config.min_lr_ratio
         self.step = int(payload["step"])
+        if not continue_run or not payload.get("scheduler"):
+            self.scheduler.start_step = self.step
+            self.scheduler.step_index = self.step
+        if continue_run and payload.get("scaler") and self.scaler.is_enabled():
+            self.scaler.load_state_dict(payload["scaler"])
         self.tokens_seen = int(payload["tokens_seen"])
-        self.best_val_loss = payload.get("best_val_loss")
-        self.micro_batch_size = int(payload.get("micro_batch_size", self.micro_batch_size))
-        self.scheduler.step_index = self.step
+        self.best_val_loss = payload.get("best_val_loss") if continue_run else None
+        self.last_val_loss = (
+            payload.get("val_loss", self.best_val_loss) if continue_run else None
+        )
+        if not continue_run:
+            self.last_loss = None
+        if continue_run:
+            self.micro_batch_size = int(payload.get("micro_batch_size", self.micro_batch_size))
 
-        rng = payload.get("rng") or {}
-        if rng.get("torch") is not None:
-            torch.set_rng_state(rng["torch"])
-        if rng.get("cuda") and torch.cuda.is_available():
-            try:
-                torch.cuda.set_rng_state_all(rng["cuda"])
-            except (RuntimeError, ValueError):  # pragma: no cover - different GPU count
-                log.warning("could not restore CUDA RNG state on this device")
-        _set_python_state(rng.get("python"))
-        _set_numpy_state(rng.get("numpy"))
+        if continue_run:
+            rng = payload.get("rng") or {}
+            if rng.get("torch") is not None:
+                torch.set_rng_state(rng["torch"])
+            if rng.get("cuda") and torch.cuda.is_available():
+                try:
+                    torch.cuda.set_rng_state_all(rng["cuda"])
+                except (RuntimeError, ValueError):  # pragma: no cover - different GPU count
+                    log.warning("could not restore CUDA RNG state on this device")
+            _set_python_state(rng.get("python"))
+            _set_numpy_state(rng.get("numpy"))
 
-        dataset_state = payload.get("dataset_state") or {}
-        if dataset_state.get("train"):
-            self.train_source.load_state_dict(dataset_state["train"])
-        if self.val_source and dataset_state.get("val"):
-            self.val_source.load_state_dict(dataset_state["val"])
+            dataset_state = payload.get("dataset_state") or {}
+            if dataset_state.get("train"):
+                self.train_source.load_state_dict(dataset_state["train"])
+            if self.val_source and dataset_state.get("val"):
+                self.val_source.load_state_dict(dataset_state["val"])
         log.info(
-            "resumed %s at step %d (%.2fM tokens seen)",
+            "%s %s at step %d (%.2fM tokens seen)",
+            "resumed" if continue_run else "initialized from",
             Path(path).name,
             self.step,
             self.tokens_seen / 1e6,
@@ -516,6 +540,7 @@ class Trainer:
         status = "completed"
         reason = "max_steps"
         checkpoint_name: str | None = None
+        checkpoint_step: int | None = None
         log.info(
             "training %s: step %d/%d, %s tokens/step, %s on %s",
             self.run_dir.name,
@@ -602,6 +627,7 @@ class Trainer:
                                 evaluation["val_perplexity"],
                             )
                             checkpoint_name = self.save(is_best=True).name
+                            checkpoint_step = self.step
                         else:
                             self.bad_evals += 1
                             log.info(
@@ -617,12 +643,15 @@ class Trainer:
 
                 if cfg.save_interval and self.step % cfg.save_interval == 0 and not is_best:
                     checkpoint_name = self.save().name
+                    checkpoint_step = self.step
         finally:
             self._restore_signal_handlers()
             if status in ("stopped", "paused", "aborted", "early_stopped"):
                 checkpoint_name = self.save(tag=status).name
-            elif checkpoint_name is None:
+                checkpoint_step = self.step
+            elif checkpoint_step != self.step:
                 checkpoint_name = self.save(tag="final").name
+                checkpoint_step = self.step
             metrics.close()
 
         duration = time.time() - started

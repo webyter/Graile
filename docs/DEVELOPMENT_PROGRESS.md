@@ -36,7 +36,7 @@ bf16, 7.7 GB RAM, CPU only, Python 3.11.18 with torch 2.4.1+cpu.
 | Attention (8 heads, 128 seq, fp32) | 0.69 ms/step | same |
 | Training throughput, 1.8M-param model, batch 4 x 128 | 3,226 tokens/s | same |
 | Inference throughput, same model | 446 tokens/s | same |
-| Recommendation for `mini` on this runner | batch 4, seq 512, accum 32, fp32, ~8.6 h per 100M tokens | `recommend_training()` |
+| Recommendation for `low` on this runner | batch 4, seq 512, accum 32, fp32, ~8.6 h per 100M tokens | `recommend_training()` |
 
 Integration training run (2 layers, d_model 64, vocab 512, ctx 64, seq 32,
 micro-batch 4, lr 5e-3, warmup 3), same CI run:
@@ -57,8 +57,35 @@ perplexity on a 22-document corpus. That is a pipeline proof, not a claim about
 model quality - the corpus is tiny and the point is that it learns at all.
 
 These numbers describe a 2-vCPU CI runner and a toy model. They are not
-extrapolations to the 10M `mini` preset or to your machine; run
+extrapolations to the 10M `low` preset or to your machine; run
 `graile hardware benchmark` locally for that.
+
+## Chat-quality run (in progress)
+
+The earlier SFT set was 76,979 arithmetic drills with a single greeting, so the
+model answered `hi` with a number: the recovery checkpoint returned `72.` for a
+raw `hi` prompt and `3.` in chat. The fixed task set now includes five chat
+probes, and that checkpoint records `0/5` in
+`datasets/evaluation/intelligence-history.jsonl`.
+
+The replacement pipeline is:
+
+1. `configs/wikipedia-100m.yaml` pretrains a 6.5M-parameter model for 100M
+   tokens (6,104 steps x 16,384 tokens per step) on the prepared 265M-token
+   Wikipedia shard, reusing the existing 1,854-token BPE. This host
+   (Xeon 8488C, 2 logical cores) exposes AMX/avx512-bf16; bf16 autocast
+   measured ~1.6x faster than fp32 in `/tmp` benchmarks, so the config sets
+   `precision: bf16` explicitly. Observed throughput is ~3,000 tokens/s
+   (ETA ~9 hours); the run is not finished, so no loss curve is claimed here.
+2. `scripts/build_chat_sft.py` merges curated greetings, Qwen teacher
+   conversation data and a capped arithmetic subset into
+   `datasets/processed/chat-sft-v1.jsonl`, so greetings are not drowned by
+   arithmetic drills. Category names match the weakness-report aliases, so
+   `--weakness-report` weighting applies to the merged set.
+3. `scripts/intelligence_check.sh RUN` scores the fixed probes, appends to the
+   history and reports the change since the previous check. The dashboard
+   exposes the same history at `/api/intelligence` and in the Overview and Lab
+   panels.
 
 ## What is verified, and what is not
 
@@ -84,6 +111,9 @@ Verified by automated tests (run in CI on Linux, CPU-only):
 * the API refuses a request without a session cookie, refuses a write without
   the CSRF header, rejects a wrong password, rate limits sign-in, and answers
   409 when there is no checkpoint to chat with;
+* `scripts/service_smoke.sh` starts the service on a real loopback socket,
+  reads `/api/health`, `/api/overview`, `/api/system`, `/api/security`,
+  `/api/runs`, `/api/datasets` and `/api/knowledge`, and stops it cleanly;
 * portable packages carry weights, config and tokenizer, verify every member
   digest, and refuse an altered package before installing anything;
 * conversation consolidation is extractive, idempotent, and reaches recall
@@ -103,11 +133,9 @@ Not verified anywhere yet, and therefore not claimed:
 * `torch.compile` on the inference model;
 * dynamic INT8 quantisation beyond what CPU CI exercises;
 * PM2 supervision via `start.sh` / `stop.sh`;
-* the dashboard in a browser: CI typechecks and builds it, but no page was
-  opened while writing this, and its fetch/SSE wiring has no automated test;
-* the service on a real socket (the tests use FastAPI's `TestClient`); the
-  `scripts/service_smoke.sh` check binds a loopback port in CI, but it has not
-  run here;
+* the dashboard in a browser: the TypeScript typecheck and production build
+  pass locally and in CI, but no page was opened while writing this, and its
+  fetch/SSE wiring has no automated test;
 * the Python 3.10 compat job and the dashboard job in CI: neither has run yet;
 * TLS in a browser: the certificate/key flags are validated, but no handshake
   is exercised in CI;
@@ -123,7 +151,7 @@ Not verified anywhere yet, and therefore not claimed:
 
 ## Known limitations
 
-* The model is small. `mini` at ~10.2M parameters will learn grammar and local
+* The model is small. `low` at ~10.2M parameters will learn grammar and local
   structure on a modest corpus; it will not be broadly knowledgeable. Larger
   presets are configuration targets that need hardware this project has not
   measured.

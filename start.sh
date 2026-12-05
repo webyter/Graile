@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Start a training run under PM2 so it survives a closed terminal.
 #
-#   ./start.sh smoke                      # uses configs/smoke.yaml, dataset "smoke"
-#   ./start.sh mini CONFIG=configs/mini.yaml DATASET=tinystories-valid
+#   ./start.sh low CONFIG=configs/low.yaml DATASET=my-corpus
 #
 # Use ./stop.sh <name> to stop it. For interactive runs, prefer
 # `graile train pretrain ...` directly: Ctrl-C there checkpoints and exits.

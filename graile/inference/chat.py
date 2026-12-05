@@ -123,7 +123,7 @@ def render_supervised(
         parts.append(prefix)
         cursor += len(prefix)
         if message.role == "assistant":
-            spans.append((cursor, cursor + len(message.content)))
+            spans.append((cursor, cursor + len(message.content) + len("<|eos|>")))
         parts.append(f"{message.content}<|eos|>\n")
         cursor += len(message.content) + len("<|eos|>\n")
     return "".join(parts), spans
@@ -188,9 +188,12 @@ def _encode_segments(
         header = tokenizer.encode(f"{token}\n", allow_special=True)
         ids.extend(header)
         labels.extend([-100] * len(header))
-        body = tokenizer.encode(f"{message.content}<|eos|>\n", allow_special=True)
+        body = tokenizer.encode(f"{message.content}<|eos|>", allow_special=True)
         ids.extend(body)
         labels.extend(body if message.role == "assistant" else [-100] * len(body))
+        separator = tokenizer.encode("\n", allow_special=True)
+        ids.extend(separator)
+        labels.extend([-100] * len(separator))
     return ids, labels
 
 

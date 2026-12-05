@@ -1,50 +1,49 @@
 model:
-  name: graile-mini
-  vocab_size: 16384
+  name: graile-student-5m-v2
+  vocab_size: 4096
   d_model: 256
-  n_layers: 8
-  n_heads: 8
+  n_layers: 5
+  n_heads: 4
   n_kv_heads: 2
   d_ff: 768
-  max_seq_len: 512
-  dropout: 0.0
-  norm_eps: 1.0e-5
+  max_seq_len: 1024
+  dropout: 0.05
+  norm_eps: 1.0e-05
   rope_theta: 10000.0
   tie_embeddings: true
-
+  sliding_window: null
+  init_std: 0.02
 train:
-  run_name: mini
-  seq_len: 512
-  micro_batch_size: 8
-  grad_accum: 4
-  max_steps: 3000
-  lr: 3.0e-3
+  run_name: graile-student-5m-v2
+  seq_len: 256
+  micro_batch_size: 2
+  grad_accum: 2
+  max_steps: 10000
+  lr: 0.0003
   min_lr_ratio: 0.1
-  warmup_steps: 100
+  warmup_steps: 200
   weight_decay: 0.1
   beta1: 0.9
   beta2: 0.95
-  eps: 1.0e-8
+  eps: 1.0e-08
   grad_clip: 1.0
   precision: auto
   seed: 1337
   deterministic: false
   log_interval: 10
-  eval_interval: 250
+  eval_interval: 500
   eval_batches: 20
-  save_interval: 250
+  save_interval: 1000
   keep_last_n: 3
   activation_checkpointing: false
   compile: false
   out_dir: checkpoints
-
 tokenizer:
-  vocab_size: 16384
+  vocab_size: 4096
   min_frequency: 2
   max_train_bytes: 33554432
   reserved_special: 8
-  version: "1"
-
+  version: "2"
 runtime:
   device: auto
   threads: null

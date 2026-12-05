@@ -25,7 +25,7 @@ from graile.core import paths
 DB_NAME = "graile.db"
 
 # Bump this and append a migration; never edit an applied one.
-LATEST_VERSION = 1
+LATEST_VERSION = 3
 
 V1_STATEMENTS: tuple[str, ...] = (
     """
@@ -132,7 +132,50 @@ V1_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, V1_STATEMENTS),)
+V2_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE feedback_corrections (
+        id INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        assistant_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+        prompt TEXT NOT NULL,
+        original_response TEXT NOT NULL,
+        correction TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+)
+
+V3_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE response_ratings (
+        id INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        assistant_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+        prompt TEXT NOT NULL,
+        response TEXT NOT NULL,
+        rating INTEGER NOT NULL CHECK (rating IN (-1, 1)),
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX response_ratings_by_prompt ON response_ratings(prompt)",
+    """
+    INSERT INTO response_ratings
+        (conversation_id, assistant_message_id, prompt, response, rating, created_at, updated_at)
+    SELECT conversation_id, assistant_message_id, prompt, original_response, -1, created_at, updated_at
+    FROM feedback_corrections
+    WHERE 1
+    ON CONFLICT(assistant_message_id) DO NOTHING
+    """,
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, V1_STATEMENTS),
+    (2, V2_STATEMENTS),
+    (3, V3_STATEMENTS),
+)
 
 
 def database_path() -> Path:
@@ -245,6 +288,8 @@ def table_counts(conn: sqlite3.Connection) -> dict[str, int]:
         "run_metrics",
         "conversations",
         "messages",
+        "feedback_corrections",
+        "response_ratings",
         "memories",
         "documents",
         "chunks",

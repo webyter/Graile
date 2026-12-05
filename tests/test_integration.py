@@ -7,6 +7,7 @@ and it generates text without touching any external model.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -176,6 +177,143 @@ def test_instruction_training_runs(tmp_path: Path, tokenizer, instructions_file:
     records = load_metrics(tmp_path / "sft-run" / "metrics.jsonl")
     trained = [record for record in records if record.get("event") == "step"]
     assert trained and all(torch.isfinite(torch.tensor(record["loss"])) for record in trained)
+
+
+@pytest.mark.slow
+def test_weakness_weighted_instruction_training_smoke(tmp_path: Path, tokenizer):
+    from graile.training.supervised import train_instruct
+
+    data = tmp_path / "curriculum.jsonl"
+    records = []
+    for category in ("mathematics", "programming"):
+        for index in range(10):
+            records.append(
+                {
+                    "category": category,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": f"Give a concise {category} example {index}.",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": f"This is the {category} answer {index}.",
+                        },
+                    ],
+                    "source": "local-smoke",
+                    "license": "test-data",
+                }
+            )
+    data.write_text(
+        "".join(json.dumps(record) + "\n" for record in records),
+        encoding="utf-8",
+    )
+    model_config = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        d_model=16,
+        n_layers=1,
+        n_heads=2,
+        n_kv_heads=1,
+        d_ff=32,
+        max_seq_len=128,
+    )
+    train_config = TrainConfig(
+        run_name="curriculum-smoke",
+        seq_len=128,
+        micro_batch_size=2,
+        grad_accum=1,
+        max_steps=2,
+        lr=1e-3,
+        warmup_steps=1,
+        eval_interval=2,
+        eval_batches=1,
+        save_interval=2,
+        log_interval=1,
+        seed=5,
+    )
+
+    summary = train_instruct(
+        examples_path=data,
+        model_config=model_config,
+        train_config=train_config,
+        tokenizer=tokenizer,
+        run_dir=tmp_path / "curriculum-run",
+        device="cpu",
+        category_weights={"mathematics": 2.0, "programming": 1.0},
+    )
+
+    assert summary["steps"] == 2
+    metadata = json.loads((tmp_path / "curriculum-run" / "run.json").read_text("utf-8"))
+    assert metadata["dataset"]["category_weights"] == {
+        "mathematics": 2.0,
+        "programming": 1.0,
+    }
+
+
+@pytest.mark.slow
+def test_student_overfits_instruction_and_learns_end_of_turn(tmp_path: Path, tokenizer):
+    from graile.architecture.transformer import GraileLM
+    from graile.inference.chat import format_prompt
+    from graile.training.pretrain import Trainer
+    from graile.training.supervised import SFTBatchSource, load_examples
+
+    torch.manual_seed(7)
+    examples_path = tmp_path / "one-example.jsonl"
+    examples_path.write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": "Say hello."},
+                    {"role": "assistant", "content": "Hello, Graile."},
+                ]
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    model_config = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        d_ff=64,
+        max_seq_len=128,
+        dropout=0.0,
+    )
+    train_config = TrainConfig(
+        run_name="sft-overfit",
+        seq_len=128,
+        micro_batch_size=1,
+        grad_accum=1,
+        max_steps=250,
+        lr=1e-2,
+        min_lr_ratio=0.5,
+        warmup_steps=5,
+        eval_interval=250,
+        eval_batches=1,
+        save_interval=250,
+        log_interval=250,
+        keep_last_n=1,
+        weight_decay=0.0,
+    )
+    trainer = Trainer(
+        GraileLM(model_config),
+        model_config,
+        train_config,
+        SFTBatchSource(load_examples(examples_path), tokenizer, seq_len=128, seed=1),
+        run_dir=tmp_path / "overfit-run",
+        device="cpu",
+    )
+    summary = trainer.train()
+    generator = Generator(trainer.model.eval(), tokenizer, device="cpu", max_seq_len=128)
+    response = generator.generate(
+        format_prompt("Say hello."),
+        SamplingParams(max_new_tokens=16, greedy=True),
+    )
+
+    assert summary["final_loss"] < 1e-3
+    assert response == "Hello, Graile."
 
 
 @pytest.mark.slow

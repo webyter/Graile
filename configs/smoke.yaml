@@ -1,4 +1,4 @@
-# Fast pipeline check on a tiny corpus: ~100 steps, vocabulary 2400.
+# Fast pipeline check on a tiny corpus: ~100 steps, vocabulary target 2400.
 # Suitable for `graile tokenizer train --vocab-size 2400` + a few MB of text.
 model:
   name: graile-smoke

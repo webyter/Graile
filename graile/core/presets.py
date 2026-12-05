@@ -1,9 +1,7 @@
 """Model size presets.
 
-Presets are *configuration targets*, not trained artifacts. Only ``mini-s``
-and ``mini`` have been trained in this project; ``medium`` and above are
-architecture settings whose parameter counts are computed exactly by
-:meth:`ModelConfig.num_params` and shown by ``graile model inspect``.
+Presets are configuration targets, not trained artifacts. Their parameter
+counts are computed exactly by :meth:`ModelConfig.num_params`.
 """
 
 from __future__ import annotations
@@ -13,21 +11,9 @@ from typing import Any
 from graile.core.config import ModelConfig, human_count
 
 PRESETS: dict[str, dict[str, Any]] = {
-    # Tiny configuration used by the test suite and CI smoke runs.
-    "mini-s": {
-        "name": "graile-mini-s",
-        "vocab_size": 8192,
-        "d_model": 128,
-        "n_layers": 4,
-        "n_heads": 4,
-        "n_kv_heads": 2,
-        "d_ff": 344,
-        "max_seq_len": 256,
-        "dropout": 0.0,
-    },
-    # First real training target of this project (~10M parameters).
-    "mini": {
-        "name": "graile-mini",
+    # Default small training target (~10M parameters).
+    "low": {
+        "name": "graile-low",
         "vocab_size": 16384,
         "d_model": 256,
         "n_layers": 8,
@@ -73,13 +59,9 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 ALIASES = {
-    "minis": "mini-s",
-    "mini_s": "mini-s",
-    "small": "mini-s",
-    "tiny": "mini-s",
-    "3m": "mini-s",
-    "graile-mini-s": "mini-s",
-    "graile-mini": "mini",
+    "small": "low",
+    "tiny": "low",
+    "graile-low": "low",
     "graile-medium": "medium",
     "graile-high": "high",
     "graile-max": "max",

@@ -131,7 +131,7 @@ def _training_speed(device: torch.device, seq_len: int, batch: int, steps: int) 
     from graile.architecture.transformer import GraileLM
     from graile.core.presets import get_preset
 
-    cfg = get_preset("mini-s")
+    cfg = get_preset("low")
     cfg.max_seq_len = max(cfg.max_seq_len, seq_len)
     model = GraileLM(cfg).to(device)
     model.train()
@@ -161,7 +161,7 @@ def _inference_speed(device: torch.device, new_tokens: int) -> float:
     from graile.architecture.transformer import GraileLM
     from graile.core.presets import get_preset
 
-    cfg = get_preset("mini-s")
+    cfg = get_preset("low")
     model = GraileLM(cfg).to(device).eval()
     prompt = torch.randint(0, cfg.vocab_size, (1, 8), device=device)
     with torch.no_grad():

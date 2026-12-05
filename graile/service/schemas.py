@@ -7,6 +7,8 @@ enforced in one place (here) rather than repeated in every endpoint.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -36,6 +38,12 @@ class ConversationCreate(BaseModel):
 
 class ConversationRename(BaseModel):
     title: str = Field(..., min_length=1, max_length=120)
+
+
+class ResponseRating(BaseModel):
+    conversation_id: int = Field(..., ge=1)
+    assistant_message_id: int = Field(..., ge=1)
+    rating: Literal[-1, 1]
 
 
 class MemoryCreate(BaseModel):

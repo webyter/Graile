@@ -18,9 +18,24 @@ export function ChatPage() {
   const [streaming, setStreaming] = useState("");
   const [context, setContext] = useState<ContextItem[]>([]);
   const [problem, setProblem] = useState<string | null>(null);
+  const [feedbackNotice, setFeedbackNotice] = useState<string | null>(null);
+  const [ratingId, setRatingId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [run, setRun] = useState<string | null>(null);
   const abort = useRef<AbortController | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const log = logRef.current;
+    if (log) {
+      log.scrollTop = log.scrollHeight;
+    }
+  }, [messages, streaming]);
+
+  const focusComposer = () => {
+    window.requestAnimationFrame(() => composerRef.current?.focus());
+  };
 
   useEffect(() => {
     if (!run && models.data && models.data.models.length > 0) {
@@ -32,6 +47,8 @@ export function ChatPage() {
     setConversationId(id);
     setStreaming("");
     setProblem(null);
+    setFeedbackNotice(null);
+    setRatingId(null);
     try {
       const conversation = await api.conversation(id);
       setMessages(conversation.messages);
@@ -47,6 +64,49 @@ export function ChatPage() {
     setStreaming("");
     setContext([]);
     setProblem(null);
+    setFeedbackNotice(null);
+    setRatingId(null);
+    focusComposer();
+  };
+
+  const removeConversation = async (id: number) => {
+    if (!window.confirm("Delete this conversation? Its messages will be removed from this workspace.")) {
+      return;
+    }
+    try {
+      await api.deleteConversation(id);
+      if (conversationId === id) {
+        startNew();
+      }
+      conversations.reload();
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const rateReply = async (messageId: number, rating: -1 | 1) => {
+    if (conversationId === null) {
+      return;
+    }
+    setRatingId(messageId);
+    setProblem(null);
+    try {
+      const saved = await api.rateReply({
+        conversation_id: conversationId,
+        assistant_message_id: messageId,
+        rating,
+      });
+      setMessages((previous) =>
+        previous.map((message) =>
+          message.id === messageId ? { ...message, rating: saved.rating } : message,
+        ),
+      );
+      setFeedbackNotice("Rating saved. Matching likes and unlikes become DPO training pairs.");
+    } catch (error) {
+      setProblem(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRatingId(null);
+    }
   };
 
   const send = async () => {
@@ -88,7 +148,12 @@ export function ChatPage() {
             setProblem(String(event.data.message ?? "generation failed"));
           } else if (event.name === "done") {
             const text = String(event.data.text ?? reply);
-            setMessages((previous) => [...previous, { role: "assistant", content: text }]);
+            const assistantMessage: ChatMessage = { role: "assistant", content: text };
+            const assistantId = Number(event.data.assistant_message_id);
+            if (Number.isSafeInteger(assistantId) && assistantId > 0) {
+              assistantMessage.id = assistantId;
+            }
+            setMessages((previous) => [...previous, assistantMessage]);
             setStreaming("");
           }
         },
@@ -105,131 +170,238 @@ export function ChatPage() {
     }
   };
 
+  const hasModels = (models.data?.models.length ?? 0) > 0;
+  const starters = [
+    "What can you help with?",
+    "Summarize the notes I indexed.",
+    "Explain what this model was trained on.",
+    "Write a short Python function that reverses a list.",
+  ];
+
   return (
     <>
-      <div className="panel">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <h2>Conversations</h2>
-          <div className="row">
-            <select
-              value={run ?? ""}
-              onChange={(event) => setRun(event.target.value || null)}
-              style={{ width: 190 }}
-            >
-              <option value="">default checkpoint</option>
-              {(models.data?.models ?? []).map((model) => (
-                <option key={model.run} value={model.run}>
-                  {model.run} (step {model.step})
-                </option>
-              ))}
-            </select>
-            <button className="ghost" onClick={startNew}>
-              New chat
+      <div className="chat-layout">
+        <aside className="chat-sidebar">
+          <div className="chat-sidebar-head">
+            <h2>Conversations</h2>
+            <button className="chat-new" type="button" onClick={startNew}>
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              New
             </button>
           </div>
-        </div>
-        {models.data && models.data.models.length === 0 ? (
-          <p className="muted">
-            No trained checkpoint yet: chat needs weights. Run the smoke training
-            first (<code>./scripts/smoke_train.sh</code>), then reload.
-          </p>
-        ) : null}
-        <div className="list" style={{ marginTop: 10 }}>
-          {(conversations.data ?? []).map((conversation) => (
-            <button
-              key={conversation.id}
-              className={conversation.id === conversationId ? "active" : ""}
-              onClick={() => void open(conversation.id)}
-            >
-              {conversation.title || `conversation ${conversation.id}`}
-              <span className="muted"> · {conversation.messages} messages</span>
-              <span className="muted"> · {formatWhen(conversation.updated_at)}</span>
-            </button>
-          ))}
           {(conversations.data ?? []).length === 0 ? (
-            <span className="muted">No conversation yet.</span>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="panel">
-        <h2>Chat</h2>
-        <div className="chat-log">
-          {messages.map((message, index) => (
-            <div key={message.id ?? `${message.role}-${index}`} className={`bubble ${message.role}`}>
-              <span className="role">{message.role}</span>
-              {message.content}
+            <div className="chat-sidebar-empty">
+              No conversation yet. Send the first message to start one.
             </div>
-          ))}
-          {streaming ? (
-            <div className="bubble assistant">
-              <span className="role">assistant</span>
-              {streaming}
-            </div>
-          ) : null}
-          {messages.length === 0 && !streaming ? (
-            <p className="muted">
-              Straight generation from your checkpoint, with passages and memories
-              from this machine added before the prompt.
-            </p>
-          ) : null}
-        </div>
-        {problem ? <p className="error">{problem}</p> : null}
-        <div style={{ marginTop: 12 }}>
-          <textarea
-            value={draft}
-            placeholder="Ask, or just start a sentence…"
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
-                event.preventDefault();
-                void send();
-              }
-            }}
-          />
-          <div className="row" style={{ marginTop: 8 }}>
-            <button className="action" onClick={() => void send()} disabled={busy || !draft.trim()}>
-              {busy ? "generating…" : "Send"}
-            </button>
-            {busy ? (
-              <button className="ghost" onClick={() => abort.current?.abort()}>
-                Stop
-              </button>
-            ) : null}
-            <span className="muted">{draft.length} characters</span>
-          </div>
-        </div>
-      </div>
-
-      {context.length > 0 ? (
-        <div className="panel">
-          <h2>Retrieved context</h2>
-          <table>
-            <thead>
-              <tr>
-                <th>kind</th>
-                <th>source</th>
-                <th>score</th>
-                <th>text</th>
-              </tr>
-            </thead>
-            <tbody>
-              {context.map((item, index) => (
-                <tr key={`${item.kind}-${index}`}>
-                  <td>
-                    <span className="badge">{item.kind}</span>
-                  </td>
-                  <td className="muted">{item.source}</td>
-                  <td>{item.score.toFixed(3)}</td>
-                  <td className="muted">{item.text.slice(0, 220)}</td>
-                </tr>
+          ) : (
+            <div className="conversation-list">
+              {(conversations.data ?? []).map((conversation) => (
+                <div className="conversation-row" key={conversation.id}>
+                  <button
+                    type="button"
+                    className={`conversation ${conversation.id === conversationId ? "selected" : ""}`}
+                    onClick={() => void open(conversation.id)}
+                  >
+                    <span className="conversation-title">
+                      {conversation.title || `Conversation ${conversation.id}`}
+                    </span>
+                    <span className="conversation-meta">
+                      {conversation.messages} messages · {formatWhen(conversation.updated_at)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="conversation-delete"
+                    aria-label={`Delete ${conversation.title || `conversation ${conversation.id}`}`}
+                    title="Delete conversation"
+                    onClick={() => void removeConversation(conversation.id)}
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M6 7h12" />
+                      <path d="M9 7V5h6v2" />
+                      <path d="M8 7l1 12h6l1-12" />
+                    </svg>
+                  </button>
+                </div>
               ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
+            </div>
+          )}
+        </aside>
 
-      <MemoryPanel />
+        <section className="chat-main">
+          <div className="chat-main-head">
+            <div className="chat-model">
+              <span className="model-card-label">MODEL</span>
+              <select
+                value={run ?? ""}
+                onChange={(event) => setRun(event.target.value || null)}
+                aria-label="Checkpoint used for this conversation"
+              >
+                <option value="">default checkpoint</option>
+                {(models.data?.models ?? []).map((model) => (
+                  <option key={model.run} value={model.run}>
+                    {model.run} (step {model.step})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className="chat-status">
+              <span className="status-dot" />
+              {busy ? "generating" : "ready"}
+            </span>
+          </div>
+
+          <div className="chat-log" ref={logRef}>
+            {messages.length === 0 && !streaming ? (
+              <div className="chat-empty">
+                <span className="chat-empty-mark">G</span>
+                <strong>
+                  {hasModels ? "Start a conversation" : "No checkpoint yet"}
+                </strong>
+                <p>
+                  {hasModels
+                    ? "Your checkpoint runs on this machine. Passages and memories from your workspace are added before the prompt."
+                    : "Train a model on your corpus before starting a conversation. Once a checkpoint exists it appears in the model picker above."}
+                </p>
+                {hasModels ? (
+                  <div className="prompt-chips" aria-label="Suggested prompts">
+                    {starters.map((starter) => (
+                      <button
+                        key={starter}
+                        type="button"
+                        className="prompt-chip"
+                        onClick={() => {
+                          setDraft(starter);
+                          focusComposer();
+                        }}
+                      >
+                        {starter}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {messages.map((message, index) => (
+              <div
+                key={message.id ?? `${message.role}-${index}`}
+                className={`chat-message ${message.role}`}
+              >
+                <div className={`bubble ${message.role}`}>
+                  <span className="role">{message.role}</span>
+                  {message.content}
+                </div>
+                {message.role === "assistant" && typeof message.id === "number" ? (
+                  <div className="message-feedback">
+                    <button
+                      className={message.rating === 1 ? "rating selected" : "rating"}
+                      aria-label="Like this reply"
+                      aria-pressed={message.rating === 1}
+                      disabled={ratingId === message.id}
+                      onClick={() => void rateReply(message.id!, 1)}
+                    >
+                      Like
+                    </button>
+                    <button
+                      className={message.rating === -1 ? "rating selected" : "rating"}
+                      aria-label="Unlike this reply"
+                      aria-pressed={message.rating === -1}
+                      disabled={ratingId === message.id}
+                      onClick={() => void rateReply(message.id!, -1)}
+                    >
+                      Unlike
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ))}
+
+            {streaming ? (
+              <div className="chat-message assistant">
+                <div className="bubble assistant">
+                  <span className="role">assistant</span>
+                  {streaming}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {problem ? <p className="chat-notice error">{problem}</p> : null}
+          {feedbackNotice ? <p className="chat-notice">{feedbackNotice}</p> : null}
+
+          <div className="composer">
+            <textarea
+              ref={composerRef}
+              aria-label="Message to model"
+              placeholder={hasModels ? "Ask your checkpoint anything…" : "Train a checkpoint to start chatting"}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void send();
+                }
+              }}
+            />
+            <div className="composer-actions">
+              <button
+                className="button button-primary"
+                type="button"
+                onClick={() => void send()}
+                disabled={busy || !draft.trim()}
+              >
+                {busy ? "Generating…" : "Send"}
+              </button>
+              {busy ? (
+                <button
+                  className="button button-quiet"
+                  type="button"
+                  onClick={() => abort.current?.abort()}
+                >
+                  Stop
+                </button>
+              ) : null}
+              <span className="composer-hint">
+                <kbd>Enter</kbd> to send · <kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line
+              </span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="chat-extras">
+        <div className="panel">
+          <div className="panel-heading">
+            <div>
+              <span className="eyebrow">CONTEXT</span>
+              <h2>Retrieved passages</h2>
+            </div>
+            <span className="badge">{context.length}</span>
+          </div>
+          {context.length === 0 ? (
+            <p className="muted">Passages used for the last reply will appear here.</p>
+          ) : (
+            <div className="context-list">
+              {context.map((item, index) => (
+                <div className="context-item" key={`${item.kind}-${index}`}>
+                  <span className="badge">{item.kind}</span>
+                  <p>{item.text.slice(0, 320)}</p>
+                  <span className="context-source">
+                    {item.source}
+                    <br />
+                    {item.score.toFixed(3)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <MemoryPanel />
+      </div>
     </>
   );
 }
@@ -266,71 +438,93 @@ function MemoryPanel() {
 
   return (
     <div className="panel">
-      <h2>Memory</h2>
-      <p className="muted">
-        Recalled by word overlap, importance and recency, then added to the chat
-        prompt as context.
-      </p>
-      <div className="row" style={{ marginTop: 10 }}>
-        <input
-          value={query}
-          placeholder="recall by words (empty lists everything)"
-          onChange={(event) => setQuery(event.target.value)}
-          style={{ flex: 1 }}
-        />
+      <div className="panel-heading">
+        <div>
+          <span className="eyebrow">MEMORY</span>
+          <h2>Saved notes</h2>
+        </div>
+        <span className="badge">{(memories.data ?? []).length}</span>
       </div>
-      <div style={{ marginTop: 10 }}>
+      <p className="muted">Notes saved here can be recalled into chat context.</p>
+      <div className="memory-form">
         <input
-          value={text}
-          placeholder="remember something"
-          onChange={(event) => setText(event.target.value)}
+          aria-label="Search saved memories"
+          placeholder="Search memories…"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
         />
-        <div className="row" style={{ marginTop: 8 }}>
+        <input
+          aria-label="Memory to save"
+          placeholder="Add a note to remember"
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              void remember();
+            }
+          }}
+        />
+        <div className="row">
           <input
             type="range"
             min={0}
             max={1}
             step={0.05}
+            aria-label="Memory importance"
             value={importance}
             onChange={(event) => setImportance(Number(event.target.value))}
-            style={{ maxWidth: 160 }}
+            style={{ maxWidth: 150 }}
           />
           <span className="muted">importance {importance.toFixed(2)}</span>
-          <button className="action" onClick={() => void remember()} disabled={!text.trim()}>
-            Remember
+          <button
+            className="button button-secondary"
+            type="button"
+            onClick={() => void remember()}
+            disabled={!text.trim()}
+          >
+            Save
           </button>
         </div>
       </div>
-      {problem ? <p className="error">{problem}</p> : null}
+      {problem ? <p className="notice error">{problem}</p> : null}
       {(memories.data ?? []).length === 0 ? (
-        <p className="muted">Nothing stored yet.</p>
+        <p className="muted" style={{ marginTop: 14 }}>
+          No memories yet.
+        </p>
       ) : (
-        <table style={{ marginTop: 10 }}>
-          <thead>
-            <tr>
-              <th>memory</th>
-              <th>kind</th>
-              <th>score</th>
-              <th>used</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {(memories.data ?? []).map((memory) => (
-              <tr key={memory.id}>
-                <td>{memory.text}</td>
-                <td className="muted">{memory.kind}</td>
-                <td>{typeof memory.score === "number" ? memory.score.toFixed(3) : "—"}</td>
-                <td className="muted">{memory.uses}×</td>
-                <td>
-                  <button className="ghost" onClick={() => void forget(memory.id)}>
-                    Forget
-                  </button>
-                </td>
+        <div className="table-scroll memory-table">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>memory</th>
+                <th>kind</th>
+                <th>score</th>
+                <th>used</th>
+                <th />
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {(memories.data ?? []).map((memory) => (
+                <tr key={memory.id}>
+                  <td>{memory.text}</td>
+                  <td className="table-muted">{memory.kind}</td>
+                  <td>{typeof memory.score === "number" ? memory.score.toFixed(3) : "—"}</td>
+                  <td className="table-muted">{memory.uses}×</td>
+                  <td>
+                    <button
+                      className="button button-quiet"
+                      type="button"
+                      onClick={() => void forget(memory.id)}
+                    >
+                      Forget
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

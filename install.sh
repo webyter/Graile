@@ -29,16 +29,27 @@ for arg in "$@"; do
   esac
 done
 
-PYTHON="${PYTHON:-python3}"
-if ! command -v "${PYTHON}" >/dev/null 2>&1; then
-  echo "python3 is required (3.10 or newer)." >&2
+if [[ -z "${PYTHON:-}" ]]; then
+  for candidate in python3.12 "$HOME/.local/bin/python3.12" python3; do
+    if { command -v "${candidate}" >/dev/null 2>&1 || [[ -x "${candidate}" ]]; } \
+      && "${candidate}" -c 'import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] < (3, 13) else 1)' \
+      >/dev/null 2>&1; then
+      PYTHON="${candidate}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${PYTHON:-}" ]]; then
+  echo "Python 3.10–3.12 is required (the pinned PyTorch build does not support 3.13+)." >&2
+  echo "Install Python 3.12 or set PYTHON=/path/to/python3.12 and retry." >&2
   exit 1
 fi
 
 "${PYTHON}" - <<'PY'
 import sys
-if sys.version_info < (3, 10):
-    sys.exit("Graile needs Python 3.10 or newer; found %s" % ".".join(map(str, sys.version_info[:3])))
+if not (3, 10) <= sys.version_info[:2] < (3, 13):
+    sys.exit("Graile needs Python 3.10–3.12; found %s" % ".".join(map(str, sys.version_info[:3])))
 PY
 
 if [[ "${PROFILE}" == "gpu" ]]; then
@@ -74,18 +85,6 @@ cat <<'EOF'
 
 Graile is installed. Suggested next steps:
 
-  graile presets
-  graile hardware benchmark
-  graile dataset list
-  graile dataset fetch tinystories-valid --confirm
-  graile dataset prepare tinystories-valid
-  graile tokenizer train tinystories-valid --vocab-size 16384 --out models/tokenizer.json
-  graile dataset tokenize tinystories-valid --split all
-  graile train pretrain --config configs/mini.yaml --dataset tinystories-valid --run-name mini
-
-Offline checks without any download:
-
-  ./scripts/local_test.sh
-  ./scripts/smoke_train.sh
+  ./train.sh /path/to/your/texts my-dataset
 
 EOF

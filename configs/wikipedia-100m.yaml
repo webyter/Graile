@@ -1,0 +1,61 @@
+# 100M-token CPU pretraining run on the prepared Wikipedia shard.
+#
+# This machine (Xeon 8488C, 2 logical cores) exposes AMX/avx512-bf16. A
+# measured bf16 autocast step is ~1.6x faster than fp32, so precision is set
+# explicitly rather than left to the fp32-safe "auto" default.
+#
+# 256 seq x micro-batch 16 x grad-accum 4 = 16,384 tokens per step.
+# 6,104 steps is 100,007,936 tokens: ~38% of the 265M-token shard.
+# The tokenizer is the existing 1,854-token BPE, so the prepared uint16
+# shards can be reused without re-tokenising 265M tokens.
+model:
+  name: graile-wiki-10m
+  vocab_size: 1854
+  d_model: 256
+  n_layers: 8
+  n_heads: 8
+  n_kv_heads: 2
+  d_ff: 768
+  max_seq_len: 512
+  dropout: 0.0
+  norm_eps: 1.0e-5
+  rope_theta: 10000.0
+  tie_embeddings: true
+
+train:
+  run_name: wiki-100m
+  seq_len: 256
+  micro_batch_size: 16
+  grad_accum: 4
+  max_steps: 6104
+  lr: 2.0e-3
+  min_lr_ratio: 0.1
+  warmup_steps: 300
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  eps: 1.0e-8
+  grad_clip: 1.0
+  precision: bf16
+  seed: 1337
+  deterministic: false
+  log_interval: 10
+  eval_interval: 250
+  eval_batches: 20
+  save_interval: 100
+  keep_last_n: 3
+  activation_checkpointing: false
+  compile: false
+  out_dir: checkpoints
+
+tokenizer:
+  vocab_size: 1854
+  min_frequency: 2
+  max_train_bytes: 33554432
+  reserved_special: 8
+  version: "1"
+
+runtime:
+  device: auto
+  threads: 2
+  precision: auto

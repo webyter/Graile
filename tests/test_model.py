@@ -17,7 +17,7 @@ def test_parameter_count_matches_config(tiny_config: ModelConfig):
 
 
 def test_presets_match_analytic_count():
-    for name in ("mini-s", "mini"):
+    for name in ("low",):
         config = get_preset(name)
         model = GraileLM(config)
         assert count_parameters(model) == config.num_params().total

@@ -40,15 +40,19 @@ dataset_app = typer.Typer(no_args_is_help=True, help="Fetch, import, prepare and
 tokenizer_app = typer.Typer(no_args_is_help=True, help="Train and inspect the BPE tokenizer.")
 model_app = typer.Typer(no_args_is_help=True, help="Create, inspect, export and activate models.")
 train_app = typer.Typer(no_args_is_help=True, help="Run and control training.")
+feedback_app = typer.Typer(no_args_is_help=True, help="Export user preference pairs for DPO.")
 memory_app = typer.Typer(no_args_is_help=True, help="Remember, recall and forget.")
 knowledge_app = typer.Typer(no_args_is_help=True, help="Index your own files and search them.")
+teacher_app = typer.Typer(no_args_is_help=True, help="Configure and test a local or remote teacher.")
 app.add_typer(hardware_app, name="hardware")
 app.add_typer(dataset_app, name="dataset")
 app.add_typer(tokenizer_app, name="tokenizer")
 app.add_typer(model_app, name="model")
 app.add_typer(train_app, name="train")
+app.add_typer(feedback_app, name="feedback")
 app.add_typer(memory_app, name="memory")
 app.add_typer(knowledge_app, name="knowledge")
+app.add_typer(teacher_app, name="teacher")
 
 
 # --------------------------------------------------------------------------
@@ -85,6 +89,21 @@ def _find_tokenizer(explicit: Optional[str] = None) -> "object":
         )
 
 
+def _checkpoint_tokenizer(payload: dict, explicit: Optional[str] = None) -> "object":
+    from graile.training.checkpoint import validate_checkpoint_tokenizer
+
+    tokenizer_info = payload.get("tokenizer")
+    declared_path = (
+        tokenizer_info.get("path") if isinstance(tokenizer_info, dict) else None
+    )
+    tokenizer = _find_tokenizer(explicit or declared_path)
+    try:
+        validate_checkpoint_tokenizer(payload, tokenizer)
+    except ValueError as exc:
+        _fail(str(exc))
+    return tokenizer
+
+
 def _load_experiment_or_presets(config: Optional[str], preset: str) -> dict:
     if config:
         path = paths.resolve(config)
@@ -105,7 +124,7 @@ def _load_experiment_or_presets(config: Optional[str], preset: str) -> dict:
 
 
 def _resolve_checkpoint(checkpoint: Optional[str], run: Optional[str]) -> Path:
-    from graile.training.checkpoint import active_checkpoint, find_run_dir
+    from graile.training.checkpoint import active_checkpoint, find_run_dir, latest_checkpoint
 
     if checkpoint:
         path = paths.resolve(checkpoint)
@@ -117,10 +136,10 @@ def _resolve_checkpoint(checkpoint: Optional[str], run: Optional[str]) -> Path:
             run_dir = find_run_dir(run)
         except FileNotFoundError as exc:
             _fail(str(exc))
-        active = active_checkpoint(run_dir)
-        if active is None:
+        selected = active_checkpoint(run_dir) or latest_checkpoint(run_dir)
+        if selected is None:
             _fail(f"run {run_dir.name} has no checkpoints yet")
-        return active
+        return selected
     checkpoints = sorted(
         paths.checkpoints_dir().glob("*/active.json"), key=lambda p: p.stat().st_mtime, reverse=True
     )
@@ -129,25 +148,44 @@ def _resolve_checkpoint(checkpoint: Optional[str], run: Optional[str]) -> Path:
         candidate = checkpoints[0].parent / f"{pointer['checkpoint']}.pt"
         if candidate.exists():
             return candidate
-    latest = sorted(
-        paths.checkpoints_dir().glob("*/latest.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    _fail(
+        "no active Graile checkpoint; evaluate a run and activate it with "
+        "`graile model activate` or pass --checkpoint/--run."
     )
-    if latest:
-        pointer = json.loads(latest[0].read_text(encoding="utf-8"))
-        candidate = latest[0].parent / f"{pointer['checkpoint']}.pt"
-        if candidate.exists():
-            return candidate
-    _fail("no checkpoint found. Train a model first or pass --checkpoint.")
 
 
-def _load_generator(checkpoint: Optional[str], run: Optional[str], threads: Optional[int]):
+def _load_generator(
+    checkpoint: Optional[str],
+    run: Optional[str],
+    threads: Optional[int],
+    backend: Optional[str] = None,
+):
+    import os
+
+    selected_backend = backend
+    if selected_backend is None:
+        selected_backend = (
+            os.environ.get("GRAILE_CHAT_BACKEND", "graile")
+            if checkpoint is None and run is None
+            else "graile"
+        )
+    if selected_backend == "pretrained":
+        if checkpoint or run:
+            _fail("--backend pretrained cannot be combined with --checkpoint or --run")
+        from graile.inference.pretrained import PretrainedGenerator
+
+        generator = PretrainedGenerator.from_pretrained()
+        return generator, generator.info(), generator.tokenizer, None
+    if selected_backend != "graile":
+        _fail("--backend must be 'graile' or 'pretrained'")
+
     from graile.inference.engine import Generator
     from graile.training.checkpoint import build_model_from_payload, load_checkpoint
 
     path = _resolve_checkpoint(checkpoint, run)
     payload = load_checkpoint(path)
     model = build_model_from_payload(payload)
-    tokenizer = _find_tokenizer(payload.get("tokenizer", {}).get("path"))
+    tokenizer = _checkpoint_tokenizer(payload)
     return Generator(model, tokenizer, device="auto", num_threads=threads), payload, tokenizer, path
 
 
@@ -161,6 +199,54 @@ def main(
     if version:
         typer.echo(f"graile {__version__}")
         raise typer.Exit(0)
+
+
+@feedback_app.command("export")
+def feedback_export_cmd(
+    out: Optional[str] = typer.Option(
+        None, "--out", help="Output JSONL path (default: datasets/processed/feedback-preferences.jsonl)."
+    ),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing output file."),
+) -> None:
+    """Export same-prompt like/unlike pairs for preference training."""
+    from tempfile import NamedTemporaryFile
+
+    from graile.storage.store import Store
+
+    with Store() as store:
+        pairs = store.preference_pairs()
+    if not pairs:
+        _fail("no matched preference pairs; like and unlike replies to the same prompt in Chat")
+
+    target = (
+        paths.resolve(out)
+        if out is not None
+        else paths.processed_dir() / "feedback-preferences.jsonl"
+    )
+    if target.exists() and not overwrite:
+        _fail(f"{target} already exists; choose another --out path or pass --overwrite")
+
+    lines = [json.dumps(item, ensure_ascii=False) for item in pairs]
+    temporary: Path | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write("\n".join(lines) + "\n")
+        temporary.replace(target)
+    except OSError as exc:
+        _fail(f"could not export feedback to {target}: {exc}")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    _ok(f"exported {len(lines)} preference pairs to {target}")
 
 
 # --------------------------------------------------------------------------
@@ -188,7 +274,7 @@ def hardware_detect(
 def hardware_benchmark(
     quick: bool = typer.Option(False, "--quick", help="Short run: smaller matrices, fewer steps."),
     device: str = typer.Option("auto", help="auto | cpu | cuda | mps"),
-    preset: str = typer.Option("mini", help="Preset to size the recommendation for."),
+    preset: str = typer.Option("low", help="Preset to size the recommendation for."),
 ) -> None:
     """Measure matmul, attention, training and inference speed on this machine."""
     from graile.hardware.benchmark import run_benchmark
@@ -419,9 +505,31 @@ def dataset_tokenize(
 
 
 @dataset_app.command("validate")
-def dataset_validate(name: str = typer.Argument(..., help="Dataset name or shard prefix.")) -> None:
-    """Verify digests, counts and split separation for a prepared dataset."""
+def dataset_validate(
+    name: str = typer.Argument(..., help="Dataset name, shard prefix, or instruction JSONL."),
+    clean_output: Optional[str] = typer.Option(
+        None, "--clean-output", help="Write valid instruction rows to this new JSONL file."
+    ),
+) -> None:
+    """Validate instruction JSONL or prepared dataset digests and splits."""
     import hashlib
+
+    source = paths.resolve(name)
+    if source.is_file():
+        from graile.datasets.quality import validate_instruction_jsonl
+
+        try:
+            report = validate_instruction_jsonl(source, clean_output=clean_output)
+        except (FileNotFoundError, ValueError) as exc:
+            _fail(str(exc))
+        typer.echo(json.dumps(report, indent=2))
+        if report["rejected"]:
+            _fail(f"{report['rejected']} of {report['rows']} instruction rows failed validation")
+        _ok(f"{report['rows']} instruction rows passed validation")
+        return
+
+    if clean_output:
+        _fail("--clean-output is available only when validating an instruction JSONL file")
 
     prepared = paths.processed_dir() / name
     manifest_path = prepared / "manifest.json"
@@ -469,6 +577,72 @@ def dataset_validate(name: str = typer.Argument(..., help="Dataset name or shard
     if problems:
         _fail("validation failed:\n  " + "\n  ".join(problems))
     _ok(f"{name}: validation passed")
+
+
+@dataset_app.command("generate")
+def dataset_generate(
+    count: int = typer.Option(100, "--count", min=1, max=100_000, help="Target total examples in the output."),
+    out: str = typer.Option(
+        "datasets/processed/teacher-instructions.jsonl",
+        "--out",
+        help="Validated output JSONL path; interrupted runs resume from a .partial file.",
+    ),
+    categories: str = typer.Option(
+        "language,mathematics,logic,programming,general_knowledge,conversation,instruction_following,tool_use",
+        "--categories",
+        help="Comma-separated generation categories.",
+    ),
+) -> None:
+    """Generate, deduplicate, validate and locally checkpoint teacher examples."""
+    from graile.teacher.adapter import TeacherAdapter, TeacherConfig
+    from graile.teacher.dataset import generate_instruction_dataset
+
+    try:
+        adapter = TeacherAdapter(TeacherConfig.from_env())
+    except (ValueError, RuntimeError, OSError) as exc:
+        _fail(f"teacher configuration failed: {exc}")
+
+    try:
+        report = generate_instruction_dataset(
+            adapter,
+            paths.resolve(out),
+            count=count,
+            categories=tuple(item.strip() for item in categories.split(",") if item.strip()),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        _fail(f"dataset generation failed: {exc}")
+    finally:
+        adapter.close()
+    typer.echo(json.dumps(report, indent=2))
+    _ok(
+        f"validated {report['accepted']} examples; rejected {report['rejected']}; "
+        f"output: {report['cleaned_path']}"
+    )
+
+
+@teacher_app.command("test")
+def teacher_test(
+    prompt: str = typer.Option(
+        "Reply with a short greeting and identify yourself as the configured teacher.",
+        "--prompt",
+        help="Prompt to send to the configured teacher.",
+    ),
+) -> None:
+    """Send a small test request to the configured teacher backend."""
+    from graile.teacher.adapter import TeacherAdapter, TeacherConfig
+
+    try:
+        adapter = TeacherAdapter(TeacherConfig.from_env())
+    except (ValueError, RuntimeError, OSError) as exc:
+        _fail(f"teacher configuration failed: {exc}")
+    try:
+        response = adapter.generate(prompt)
+        typer.echo(response)
+        typer.echo(json.dumps(adapter.stats(), indent=2))
+    except (ValueError, RuntimeError, OSError) as exc:
+        _fail(f"teacher test failed: {exc}")
+    finally:
+        adapter.close()
 
 
 # --------------------------------------------------------------------------
@@ -541,7 +715,7 @@ def tokenizer_inspect(
 @model_app.command("create")
 def model_create(
     name: str = typer.Option(..., help="Model name (used as the directory)."),
-    preset: str = typer.Option("mini", help=f"One of: {', '.join(list_presets())}"),
+    preset: str = typer.Option("low", help=f"One of: {', '.join(list_presets())}"),
     vocab_size: Optional[int] = typer.Option(None, help="Override the vocabulary size."),
     layers: Optional[int] = typer.Option(None, "--layers"),
     d_model: Optional[int] = typer.Option(None, "--d-model"),
@@ -826,7 +1000,7 @@ def _build_sources(dataset: str, seq_len: int, tokenizer) -> tuple:
 @train_app.command("pretrain")
 def train_pretrain_cmd(
     config: Optional[str] = typer.Option(None, "--config", help="Experiment YAML."),
-    preset: str = typer.Option("mini", help="Preset when no --config is given."),
+    preset: str = typer.Option("low", help="Preset when no --config is given."),
     dataset: str = typer.Option(..., "--dataset", help="Prepared dataset name."),
     run_name: Optional[str] = typer.Option(None, "--run-name"),
     steps: Optional[int] = typer.Option(None, "--steps"),
@@ -885,6 +1059,251 @@ def train_pretrain_cmd(
     _ok(f"run directory: {summary['run_dir']}")
 
 
+@train_app.command("stream")
+def train_stream_cmd(
+    dataset: Optional[str] = typer.Option(
+        None, "--dataset", help="Prepared dataset name under datasets/processed."
+    ),
+    config: Optional[str] = typer.Option(None, "--config", help="Experiment YAML for a new run."),
+    preset: Optional[str] = typer.Option(None, "--preset", help="Model preset for a new run."),
+    tokenizer_path: Optional[str] = typer.Option(None, "--tokenizer"),
+    run_name: Optional[str] = typer.Option(None, "--run-name"),
+    run: Optional[str] = typer.Option(None, "--run", help="Resume a streaming run."),
+    from_checkpoint: Optional[str] = typer.Option(
+        None, "--from-checkpoint", help="Continue a checkpoint on the streaming dataset."
+    ),
+    replay_dataset: Optional[str] = typer.Option(
+        None, "--replay-dataset", help="Tokenized dataset to replay while continuing a model."
+    ),
+    replay_fraction: float = typer.Option(0.15, "--replay-fraction"),
+    steps: Optional[int] = typer.Option(
+        None, "--steps", help="Training step target; additional steps with --from-checkpoint."
+    ),
+    batch_size: Optional[int] = typer.Option(None, "--batch-size"),
+    seq_len: Optional[int] = typer.Option(None, "--seq-len"),
+    lr: Optional[float] = typer.Option(None, "--lr"),
+    device: str = typer.Option("auto"),
+) -> None:
+    """Train from prepared JSONL documents without writing tokenized shards."""
+    from graile.datasets.streaming import JsonlStreamingBatchSource
+    from graile.training.checkpoint import find_run_dir, latest_checkpoint, load_checkpoint
+    from graile.training.pretrain import env_thread_limit, resume_training, train_pretrain
+
+    if run and from_checkpoint:
+        _fail("--run and --from-checkpoint cannot be used together")
+    if steps is not None and steps < 1:
+        _fail("--steps must be positive")
+
+    if run:
+        if any(
+            value is not None
+            for value in (config, preset, run_name, batch_size, seq_len, lr, replay_dataset)
+        ):
+            _fail(
+                "--run cannot be combined with --config, --preset, --run-name, "
+                "--batch-size, --seq-len, --lr, or --replay-dataset"
+            )
+        try:
+            run_dir = find_run_dir(run)
+            checkpoint = latest_checkpoint(run_dir)
+            if checkpoint is None:
+                _fail(f"run {run_dir.name} has no checkpoints yet")
+            payload = load_checkpoint(checkpoint)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            _fail(str(exc))
+
+        dataset_info = payload.get("dataset") or {}
+        if not isinstance(dataset_info, dict):
+            _fail(f"run {run_dir.name} has invalid dataset metadata")
+        dataset_kind = dataset_info.get("kind")
+        if dataset_kind not in ("streaming", "continual"):
+            _fail(f"run {run_dir.name} is not a streaming training run")
+        if dataset and dataset != dataset_info.get("name"):
+            _fail(f"run {run_dir.name} was trained on dataset {dataset_info.get('name')!r}")
+        model_config = ModelConfig.from_dict(payload["model_config"], strict=False)
+        train_config = TrainConfig.from_dict(payload["train_config"], strict=False)
+        tokenizer = _checkpoint_tokenizer(payload, tokenizer_path)
+        streaming_info = dataset_info.get("streaming", {})
+        if dataset_kind == "continual" and not isinstance(streaming_info, dict):
+            _fail(f"run {run_dir.name} is missing streaming dataset metadata")
+        train_path_value = (
+            streaming_info.get("train_path")
+            if dataset_kind == "continual"
+            else dataset_info.get("train_path")
+        )
+        val_path_value = (
+            streaming_info.get("val_path")
+            if dataset_kind == "continual"
+            else dataset_info.get("val_path")
+        )
+        if not isinstance(train_path_value, str) or not isinstance(val_path_value, str):
+            _fail(f"run {run_dir.name} is missing streaming dataset paths")
+        train_path = Path(train_path_value)
+        val_path = Path(val_path_value)
+        if tokenizer.vocab_size != model_config.vocab_size:
+            _fail("tokenizer vocabulary does not match the streaming run's model")
+        if steps is not None and steps <= int(payload.get("step", 0)):
+            _fail(f"--steps must be greater than the checkpoint step {payload.get('step', 0)}")
+        try:
+            streaming_train = JsonlStreamingBatchSource(
+                train_path, tokenizer, train_config.seq_len, seed=train_config.seed
+            )
+            val_source = JsonlStreamingBatchSource(
+                val_path, tokenizer, train_config.seq_len, seed=train_config.seed + 1
+            )
+            if dataset_kind == "continual":
+                from graile.datasets.binshard import PackedShard
+                from graile.training.continual import MixedBatchSource
+
+                replay_path = streaming_info.get("replay_path")
+                if not isinstance(replay_path, str):
+                    _fail(f"run {run_dir.name} is missing its replay shard path")
+                replay_source = PackedShard(
+                    replay_path,
+                    seq_len=train_config.seq_len,
+                    seed=train_config.seed,
+                    expect_tokenizer=tokenizer.fingerprint(),
+                    expect_vocab=model_config.vocab_size,
+                )
+                train_source = MixedBatchSource(
+                    streaming_train,
+                    replay_source,
+                    replay_fraction=float(dataset_info["replay_fraction"]),
+                    seed=train_config.seed,
+                )
+            else:
+                train_source = streaming_train
+            env_thread_limit()
+            summary = resume_training(
+                checkpoint,
+                train_source,
+                val_source,
+                max_steps=steps,
+                device=device,
+                tokenizer_info=tokenizer.info(),
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            _fail(str(exc))
+    elif from_checkpoint:
+        if any(
+            value is not None
+            for value in (config, preset, run_name, batch_size, seq_len)
+        ):
+            _fail(
+            "--from-checkpoint cannot be combined with --config, --preset, "
+            "--run-name, --batch-size, or --seq-len"
+            )
+        if not dataset:
+            _fail("--dataset is required when streaming from a checkpoint")
+        if not replay_dataset:
+            _fail("--replay-dataset is required when streaming from a checkpoint")
+        from graile.datasets.binshard import load_shard
+        from graile.training.checkpoint import load_checkpoint
+        from graile.training.continual import train_continual
+
+        try:
+            checkpoint = _resolve_checkpoint(from_checkpoint, None)
+            payload = load_checkpoint(checkpoint)
+            model_config = ModelConfig.from_dict(payload["model_config"], strict=False)
+            train_config = TrainConfig.from_dict(payload["train_config"], strict=False)
+            tokenizer = _checkpoint_tokenizer(payload, tokenizer_path)
+            dataset_dir = paths.processed_dir() / dataset
+            train_path = dataset_dir / "train.jsonl"
+            val_path = dataset_dir / "val.jsonl"
+            if not train_path.is_file() or not val_path.is_file():
+                    _fail(f"prepared dataset {dataset!r} must contain train.jsonl and val.jsonl")
+            train_source = JsonlStreamingBatchSource(
+                    train_path, tokenizer, train_config.seq_len, seed=train_config.seed
+                )
+            val_source = JsonlStreamingBatchSource(
+                    val_path, tokenizer, train_config.seq_len, seed=train_config.seed + 1
+                )
+            replay_source = load_shard(
+            "train",
+            dataset=replay_dataset,
+            seq_len=train_config.seq_len,
+            seed=train_config.seed,
+            expect_tokenizer=tokenizer.fingerprint(),
+            expect_vocab=model_config.vocab_size,
+            )
+            env_thread_limit()
+            result = train_continual(
+            checkpoint_path=checkpoint,
+            new_source=train_source,
+            replay_source=replay_source,
+            val_source=val_source,
+            steps=steps if steps is not None else 1000,
+            lr=lr,
+            replay_fraction=replay_fraction,
+            device=device,
+            auto_promote=False,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            _fail(str(exc))
+        typer.echo(json.dumps(result, indent=2))
+        _ok(f"candidate checkpoint: {result.get('candidate')}")
+        return
+    else:
+        if not dataset:
+            _fail("--dataset is required for a new streaming run")
+        if replay_dataset:
+            _fail("--replay-dataset requires --from-checkpoint")
+        parsed = _load_experiment_or_presets(config, preset)
+        model_config = parsed["model"]
+        train_config = parsed["train"]
+        tokenizer = _find_tokenizer(tokenizer_path)
+        if model_config.vocab_size != tokenizer.vocab_size:
+            _fail(
+                f"model vocabulary {model_config.vocab_size} does not match tokenizer "
+                f"vocabulary {tokenizer.vocab_size}"
+            )
+        for attr, value in (
+            ("max_steps", steps),
+            ("micro_batch_size", batch_size),
+            ("seq_len", seq_len),
+            ("lr", lr),
+            ("run_name", run_name),
+        ):
+            if value is not None:
+                setattr(train_config, attr, value)
+        if train_config.seq_len > model_config.max_seq_len:
+            _fail(
+                f"seq_len {train_config.seq_len} exceeds model context {model_config.max_seq_len}"
+            )
+        dataset_dir = paths.processed_dir() / dataset
+        train_path = dataset_dir / "train.jsonl"
+        val_path = dataset_dir / "val.jsonl"
+        if not train_path.is_file() or not val_path.is_file():
+            _fail(f"prepared dataset {dataset!r} must contain train.jsonl and val.jsonl")
+        dataset_info = {
+            "kind": "streaming",
+            "name": dataset,
+            "train_path": str(train_path.resolve()),
+            "val_path": str(val_path.resolve()),
+        }
+        try:
+            train_source = JsonlStreamingBatchSource(
+                train_path, tokenizer, train_config.seq_len, seed=train_config.seed
+            )
+            val_source = JsonlStreamingBatchSource(
+                val_path, tokenizer, train_config.seq_len, seed=train_config.seed + 1
+            )
+            env_thread_limit()
+            summary = train_pretrain(
+                model_config=model_config,
+                train_config=train_config,
+                train_source=train_source,
+                val_source=val_source,
+                tokenizer_info={**tokenizer.info(), "path": str(tokenizer_path or "")},
+                dataset_info=dataset_info,
+                device=device,
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            _fail(str(exc))
+    typer.echo(json.dumps(summary, indent=2))
+    _ok(f"run directory: {summary['run_dir']}")
+
+
 @train_app.command("resume")
 def train_resume_cmd(
     run: str = typer.Option(..., "--run", help="Run name or directory."),
@@ -926,25 +1345,96 @@ def train_resume_cmd(
 @train_app.command("instruct")
 def train_instruct_cmd(
     data: str = typer.Option(..., "--data", help="Instruction JSONL."),
+    weakness_report: Optional[str] = typer.Option(
+        None,
+        "--weakness-report",
+        help=(
+            "Task report JSON from `graile tasks --out`; emphasizes weak categories "
+            "when the instruction rows have matching category fields."
+        ),
+    ),
     config: Optional[str] = typer.Option(None, "--config"),
-    preset: str = typer.Option("mini", help="Preset when no --config is given."),
+    preset: str = typer.Option("low", help="Preset when no --config is given."),
     checkpoint: Optional[str] = typer.Option(None, "--checkpoint", help="Start from these weights."),
     run_name: Optional[str] = typer.Option(None, "--run-name"),
-    steps: int = typer.Option(500, "--steps"),
+    steps: int = typer.Option(
+        5000, "--steps", help="Fine-tuning steps after the starting checkpoint (default: 5000)."
+    ),
     lr: float = typer.Option(1e-4, "--lr"),
     device: str = typer.Option("auto"),
 ) -> None:
     """Supervised instruction training with assistant-only loss masking."""
-    from graile.training.supervised import train_instruct
+    from graile.training.supervised import category_weights_from_report, train_instruct
 
-    parsed = _load_experiment_or_presets(config, preset)
+    category_weights = None
+    if weakness_report:
+        report_path = paths.resolve(weakness_report)
+        try:
+            report_data = json.loads(report_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            _fail(f"weakness report not found: {report_path}")
+        except json.JSONDecodeError as exc:
+            _fail(f"invalid weakness report: {exc}")
+        report_checkpoint = (
+            report_data.get("checkpoint") if isinstance(report_data, dict) else None
+        )
+        if isinstance(report_data, dict) and "checkpoint" in report_data and not report_checkpoint:
+            _fail("weakness report is not tied to a Graile checkpoint")
+        if report_checkpoint and not checkpoint:
+            _fail("pass the matching --checkpoint used to produce the weakness report")
+        if (
+            report_checkpoint
+            and checkpoint
+            and paths.resolve(str(report_checkpoint)) != paths.resolve(checkpoint)
+        ):
+            _fail(
+                "weakness report was measured on a different checkpoint; "
+                "rerun `graile tasks --out` for the checkpoint used by this training run"
+            )
+        try:
+            category_weights = category_weights_from_report(report_data)
+        except ValueError as exc:
+            _fail(f"invalid weakness report: {exc}")
+    checkpoint_path = _resolve_checkpoint(checkpoint, None) if checkpoint else None
+    checkpoint_payload = None
+    if checkpoint_path is not None:
+        from graile.training.checkpoint import load_checkpoint
+
+        try:
+            checkpoint_payload = load_checkpoint(checkpoint_path)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            _fail(str(exc))
+
+    if config:
+        parsed = _load_experiment_or_presets(config, preset)
+    elif checkpoint_payload is not None:
+        try:
+            model_config = ModelConfig.from_dict(checkpoint_payload["model_config"], strict=False)
+            train_config = TrainConfig.from_dict(
+                checkpoint_payload.get("train_config") or {}, strict=False
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            _fail(f"checkpoint has no usable training configuration: {exc}")
+        parsed = {"model": model_config, "train": train_config}
+    else:
+        parsed = _load_experiment_or_presets(config, preset)
+
     model_config: ModelConfig = parsed["model"]
     train_config: TrainConfig = parsed["train"]
-    train_config.max_steps = steps
+    starting_step = int(checkpoint_payload.get("step", 0)) if checkpoint_payload else 0
+    train_config.max_steps = starting_step + steps
     train_config.lr = lr
     train_config.run_name = run_name or "instruct"
-    tokenizer = _find_tokenizer()
-    resume = _resolve_checkpoint(checkpoint, None) if checkpoint else None
+    tokenizer_path = (
+        (checkpoint_payload.get("tokenizer") or {}).get("path")
+        if checkpoint_payload is not None
+        else None
+    )
+    tokenizer = (
+        _checkpoint_tokenizer(checkpoint_payload)
+        if checkpoint_payload is not None
+        else _find_tokenizer(tokenizer_path)
+    )
     try:
         summary = train_instruct(
             examples_path=paths.resolve(data),
@@ -952,7 +1442,8 @@ def train_instruct_cmd(
             train_config=train_config,
             tokenizer=tokenizer,
             device=device,
-            resume_from=resume,
+            resume_from=checkpoint_path,
+            category_weights=category_weights,
         )
     except (ValueError, FileNotFoundError) as exc:
         _fail(str(exc))
@@ -979,7 +1470,7 @@ def train_continual_cmd(
 
     payload = load_checkpoint(paths.resolve(checkpoint))
     seq_len = (payload.get("train_config") or {}).get("seq_len", 512)
-    tokenizer = _find_tokenizer((payload.get("tokenizer") or {}).get("path"))
+    tokenizer = _checkpoint_tokenizer(payload)
     new_shard = load_shard(
         "train", dataset=new_dataset, seq_len=seq_len, expect_vocab=tokenizer.vocab_size
     )
@@ -1030,8 +1521,9 @@ def train_preference_cmd(
 
     payload = load_checkpoint(paths.resolve(checkpoint))
     declared = tokenizer_path or (payload.get("tokenizer") or {}).get("path")
-    tokenizer = _find_tokenizer(
-        declared if declared and paths.resolve(declared).exists() else None
+    tokenizer = _checkpoint_tokenizer(
+        payload,
+        declared if declared and paths.resolve(declared).exists() else None,
     )
     try:
         summary = train_preference(
@@ -1119,7 +1611,7 @@ def evaluate_cmd(
     path = _resolve_checkpoint(checkpoint, run)
     payload = load_checkpoint(path)
     model = build_model_from_payload(payload)
-    tokenizer = _find_tokenizer((payload.get("tokenizer") or {}).get("path"))
+    tokenizer = _checkpoint_tokenizer(payload)
     seq_len = (payload.get("train_config") or {}).get("seq_len", 512)
     val_shard = load_shard(split, dataset=dataset, seq_len=seq_len)
     train_shard = load_shard("train", dataset=dataset, seq_len=seq_len) if include_train else None
@@ -1153,7 +1645,7 @@ def tasks_cmd(
     checkpoint: Optional[str] = typer.Option(None, "--checkpoint"),
     run: Optional[str] = typer.Option(None, "--run"),
     set_name: str = typer.Option(
-        "all", "--set", help="arithmetic | code | instruction | all"
+        "all", "--set", help="chat | arithmetic | code | instruction | all"
     ),
     max_new_tokens: int = typer.Option(24, "--max-tokens"),
     limit: Optional[int] = typer.Option(
@@ -1164,8 +1656,20 @@ def tasks_cmd(
         "--contamination",
         help="Prepared dataset to check the task prompts against.",
     ),
+    out: Optional[str] = typer.Option(
+        None, "--out", help="Write task-set results as JSON for curriculum weighting."
+    ),
+    history: bool = typer.Option(
+        False, "--history", help="Append this check to the intelligence history."
+    ),
+    history_path: Optional[str] = typer.Option(
+        None, "--history-path", help="JSONL path for the intelligence history."
+    ),
+    compare: bool = typer.Option(
+        False, "--compare", help="Show the change from the previous check."
+    ),
 ) -> None:
-    """Score fixed task sets, and optionally check prompt contamination."""
+    """Score the local Graile student and optionally check contamination."""
     from graile.datasets.binshard import iter_processed_texts
     from graile.evaluation.tasks import (
         CONTAMINATION_TOKENS,
@@ -1174,7 +1678,9 @@ def tasks_cmd(
         select_tasks,
     )
 
-    generator, _, tokenizer, _ = _load_generator(checkpoint, run, None)
+    generator, _, tokenizer, selected_checkpoint = _load_generator(
+        checkpoint, run, None, backend="graile"
+    )
     sets = None if set_name == "all" else (set_name,)
     try:
         reports = evaluate_task_sets(
@@ -1195,6 +1701,27 @@ def tasks_cmd(
                 typer.echo(
                     f"  miss: {result['prompt']} -> {str(result['generated'])[:80]!r}"
                 )
+    from graile.evaluation.history import append_history, change, read_history, summarise
+
+    record = summarise(
+        reports,
+        checkpoint=selected_checkpoint,
+        run=run
+        or (selected_checkpoint.parent.name if selected_checkpoint is not None else None),
+        task_set=set_name,
+    )
+    if history or history_path:
+        target = append_history(record, history_path)
+        _ok(
+            f"intelligence: {record['overall']['correct']}/{record['overall']['tasks']} "
+            f"({record['overall']['accuracy']:.1%}) -> {target}"
+        )
+    if compare:
+        delta = change(read_history(history_path, limit=2))
+        if delta is None:
+            _info("no previous intelligence record to compare")
+        else:
+            _ok(f"change since previous check: {delta:+.1%}")
     if contamination_dataset:
         processed = paths.processed_dir() / contamination_dataset / "train.jsonl"
         if not processed.exists():
@@ -1212,6 +1739,24 @@ def tasks_cmd(
             f"no task prompt shares {CONTAMINATION_TOKENS} tokens with "
             f"{contamination_dataset}"
         )
+    if out:
+        report_path = paths.resolve(out)
+        if report_path.exists():
+            _fail(f"report already exists: {report_path}; choose another --out path")
+        report_data = {
+            "checkpoint": str(selected_checkpoint) if selected_checkpoint else None,
+            "task_set": set_name,
+            "summary": record,
+            "reports": reports,
+        }
+        try:
+            report_path.parent.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(
+                json.dumps(report_data, indent=2) + "\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            _fail(f"could not write task report to {report_path}: {exc}")
+        _ok(f"task report: {report_path}")
 
 
 @app.command("benchmark")
@@ -1224,7 +1769,7 @@ def benchmark_cmd(
     dataset: Optional[str] = typer.Option(None, "--dataset", help="Dataset for the INT8 loss check."),
 ) -> None:
     """Measure hardware throughput; optionally compare INT8 against fp32."""
-    hardware_benchmark(quick=quick, device="auto", preset="mini")
+    hardware_benchmark(quick=quick, device="auto", preset="low")
     if not quantize:
         return
     from graile.datasets.binshard import load_shard
@@ -1243,6 +1788,9 @@ def generate_cmd(
     prompt: str = typer.Option(..., "--prompt", "-p"),
     checkpoint: Optional[str] = typer.Option(None, "--checkpoint"),
     run: Optional[str] = typer.Option(None, "--run"),
+    backend: Optional[str] = typer.Option(
+        None, "--backend", help="Inference backend: pretrained or graile."
+    ),
     max_tokens: int = typer.Option(96, "--max-tokens"),
     temperature: float = typer.Option(0.8, "--temperature"),
     top_k: int = typer.Option(40, "--top-k"),
@@ -1257,7 +1805,7 @@ def generate_cmd(
     from graile.inference.chat import format_prompt
     from graile.inference.engine import SamplingParams
 
-    generator, _, tokenizer, _ = _load_generator(checkpoint, run, None)
+    generator, _, tokenizer, _ = _load_generator(checkpoint, run, None, backend)
     text = prompt if raw else format_prompt(prompt)
     params = SamplingParams(
         max_new_tokens=max_tokens,
@@ -1278,6 +1826,9 @@ def generate_cmd(
 def chat_cmd(
     checkpoint: Optional[str] = typer.Option(None, "--checkpoint"),
     run: Optional[str] = typer.Option(None, "--run"),
+    backend: Optional[str] = typer.Option(
+        None, "--backend", help="Inference backend: pretrained or graile."
+    ),
     system: str = typer.Option("", "--system", help="Override the system prompt."),
     max_tokens: int = typer.Option(160, "--max-tokens"),
     temperature: float = typer.Option(0.8, "--temperature"),
@@ -1291,8 +1842,11 @@ def chat_cmd(
     from graile.inference.chat import format_prompt, system_with_context
     from graile.inference.engine import SamplingParams
     from graile.storage.store import Store
+    from graile.tools.calculator import CalculatorError, try_calculate_prompt
+    from graile.tools.dates import DateTimeToolError, try_datetime_prompt
+    from graile.tools.units import UnitConversionError, try_convert_prompt
 
-    generator, _, _, _ = _load_generator(checkpoint, run, None)
+    generator, _, _, _ = _load_generator(checkpoint, run, None, backend)
     store = Store() if context else None
     history: list[dict[str, str]] = []
     typer.echo("Graile chat - /exit to quit, /reset to clear.")
@@ -1312,22 +1866,55 @@ def chat_cmd(
                 typer.echo("history cleared")
                 continue
             history.append({"role": "user", "content": line})
-            base = system or None
-            if store is not None:
-                items = store.context_for(line)
-                if items:
-                    _info(f"context: {len(items)} passage(s) and memory(ies)")
-                base = system_with_context(items, base)
-            prompt = format_prompt(history, system=base)
-            typer.echo("graile> ", nl=False)
-            parts: list[str] = []
-            for chunk in generator.stream(
-                prompt, SamplingParams(max_new_tokens=max_tokens, temperature=temperature)
-            ):
-                typer.echo(chunk, nl=False)
-                parts.append(chunk)
-            typer.echo("")
-            history.append({"role": "assistant", "content": "".join(parts)})
+            try:
+                conversion = try_convert_prompt(line)
+            except UnitConversionError as exc:
+                reply = f"I couldn't safely convert those units: {exc}."
+                _info("tool: local unit conversion (verification failed)")
+            else:
+                reply = conversion.answer if conversion is not None else ""
+                if conversion is not None:
+                    _info("tool: local unit conversion (exact conversion)")
+            if not reply:
+                try:
+                    date_result = try_datetime_prompt(line)
+                except DateTimeToolError as exc:
+                    reply = f"I couldn't safely calculate that date: {exc}."
+                    _info("tool: local date/time (verification failed)")
+                else:
+                    reply = date_result.answer if date_result is not None else ""
+                    if date_result is not None:
+                        _info("tool: local date/time (deterministic result)")
+            if not reply:
+                try:
+                    calculation = try_calculate_prompt(line)
+                except CalculatorError as exc:
+                    reply = f"I couldn't safely evaluate that expression: {exc}."
+                    _info("tool: local calculator (verification failed)")
+                else:
+                    reply = calculation.answer if calculation is not None else ""
+                    if calculation is not None:
+                        _info("tool: local calculator (exact arithmetic)")
+            if not reply:
+                base = system or None
+                if store is not None:
+                    items = store.context_for(line)
+                    if items:
+                        _info(f"context: {len(items)} passage(s) and memory(ies)")
+                    base = system_with_context(items, base)
+                prompt = format_prompt(history, system=base)
+                typer.echo("graile> ", nl=False)
+                parts: list[str] = []
+                for chunk in generator.stream(
+                    prompt, SamplingParams(max_new_tokens=max_tokens, temperature=temperature)
+                ):
+                    typer.echo(chunk, nl=False)
+                    parts.append(chunk)
+                typer.echo("")
+                reply = "".join(parts)
+            else:
+                typer.echo(f"graile> {reply}")
+            history.append({"role": "assistant", "content": reply})
     finally:
         if store is not None:
             store.close()
@@ -1335,8 +1922,13 @@ def chat_cmd(
 
 @app.command("serve")
 def serve_cmd(
-    host: str = typer.Option("127.0.0.1", "--host", help="Loopback address only."),
-    port: int = typer.Option(8765, "--port", help="Port on the loopback address."),
+    host: str = typer.Option(
+        "127.0.0.1", "--host", help="Bind address; remote binds require --allow-remote."
+    ),
+    port: int = typer.Option(8765, "--port", help="Port to serve on."),
+    allow_remote: bool = typer.Option(
+        False, "--allow-remote", help="Allow remote access (requires TLS and password auth)."
+    ),
     set_password: bool = typer.Option(
         False, "--set-password", help="Set or replace the service password, then exit."
     ),
@@ -1353,15 +1945,16 @@ def serve_cmd(
         None, "--tls-key", help="PEM private key; serves https together with --tls-cert."
     ),
 ) -> None:
-    """Run the local API and dashboard, bound to 127.0.0.1."""
+    """Run the API and dashboard."""
     from graile.service.auth import Credentials
 
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        _fail(
-            f"refusing to bind {host}: the service is single-user and serves no remote "
-            "access. Keep it on 127.0.0.1 (reach it over an SSH tunnel if you need it "
-            "elsewhere)."
-        )
+    remote_bind = host not in ("127.0.0.1", "localhost", "::1")
+    if remote_bind and not allow_remote:
+        _fail(f"refusing to bind {host} without --allow-remote")
+    if remote_bind and (not tls_cert or not tls_key):
+        _fail("remote access requires both --tls-cert and --tls-key")
+    if remote_bind and no_auth:
+        _fail("remote access requires password authentication; --no-auth is loopback-only")
     if bool(tls_cert) != bool(tls_key):
         _fail("--tls-cert and --tls-key must be given together")
     certificate = paths.resolve(tls_cert) if tls_cert else None
@@ -1402,10 +1995,15 @@ def serve_cmd(
             "the dashboard is not built; the API still runs. Build it with: "
             "cd frontend && npm install && npm run build"
         )
-    application = create_app(require_auth=not no_auth, credentials=credentials)
+    application = create_app(
+        require_auth=not no_auth,
+        credentials=credentials,
+        bind_address=host,
+    )
     _ok(
         f"graile {__version__} on {scheme}://{host}:{port} "
-        f"(auth: {'off' if no_auth else 'password'}, bind: loopback)"
+        f"(auth: {'off' if no_auth else 'password'}, "
+        f"bind: {'remote' if remote_bind else 'loopback'})"
     )
     if open_browser:
         import threading

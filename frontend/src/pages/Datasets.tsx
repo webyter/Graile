@@ -19,56 +19,78 @@ export function DatasetsPage() {
   return (
     <>
       <div className="panel">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <h2>Prepared datasets</h2>
-          <button className="ghost" onClick={() => datasets.reload()}>
+        <div className="panel-heading">
+          <div>
+            <span className="eyebrow">CORPUS</span>
+            <h2>Prepared datasets</h2>
+          </div>
+          <button className="button button-quiet" onClick={() => datasets.reload()}>
             Refresh
           </button>
         </div>
         {(datasets.data ?? []).length === 0 ? (
           <p className="muted">
-            Nothing prepared yet. <code>graile dataset prepare smoke</code> writes one.
+            No prepared datasets. Use <code>./train.sh --offline PATH</code> for local text or
+            <code> ./train.sh --online SOURCE --confirm</code> to fetch an approved source.
           </p>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>dataset</th>
-                <th>documents</th>
-                <th>text</th>
-                <th>splits</th>
-                <th>created</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(datasets.data ?? []).map((dataset) => (
-                <tr
-                  key={dataset.name}
-                  onClick={() => setSelected(dataset.name)}
-                  style={{ cursor: "pointer" }}
-                >
-                  <td>{dataset.name === selected ? "▸ " : ""}{dataset.name}</td>
-                  <td>{formatCount(dataset.documents)}</td>
-                  <td>{formatBytes(dataset.bytes)}</td>
-                  <td className="muted">
-                    {Object.entries(dataset.splits)
-                      .map(([split, count]) => `${split} ${count}`)
-                      .join(", ") || "—"}
-                  </td>
-                  <td className="muted">{formatWhen(dataset.created_at)}</td>
+          <div className="table-scroll">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>dataset</th>
+                  <th>documents</th>
+                  <th>text</th>
+                  <th>splits</th>
+                  <th>created</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {(datasets.data ?? []).map((dataset) => (
+                  <tr
+                    key={dataset.name}
+                    className={dataset.name === selected ? "selected" : undefined}
+                    onClick={() => setSelected(dataset.name)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setSelected(dataset.name);
+                      }
+                    }}
+                    tabIndex={0}
+                    aria-selected={dataset.name === selected}
+                  >
+                    <td>
+                      {dataset.name === selected ? "▸ " : ""}
+                      {dataset.name}
+                    </td>
+                    <td>{formatCount(dataset.documents)}</td>
+                    <td>{formatBytes(dataset.bytes)}</td>
+                    <td className="muted">
+                      {Object.entries(dataset.splits)
+                        .map(([split, count]) => `${split} ${count}`)
+                        .join(", ") || "—"}
+                    </td>
+                    <td className="muted">{formatWhen(dataset.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
         {datasets.error ? <p className="error">{datasets.error}</p> : null}
       </div>
 
       {selected ? (
         <div className="panel">
-          <h2>{selected} manifest</h2>
-          {manifest.loading ? <p className="muted">reading the manifest…</p> : null}
-          {manifest.error ? <p className="error">{manifest.error}</p> : null}
+          <div className="panel-heading">
+            <div>
+              <span className="eyebrow">MANIFEST</span>
+              <h2>{selected}</h2>
+            </div>
+          </div>
+          {manifest.loading ? <p className="muted">Loading manifest…</p> : null}
+          {manifest.error ? <p className="notice error">{manifest.error}</p> : null}
           {manifest.data ? <pre>{JSON.stringify(manifest.data, null, 2)}</pre> : null}
         </div>
       ) : null}
@@ -101,15 +123,14 @@ function KnowledgePanel() {
     try {
       const result = await api.ingest(paths);
       setEntry("");
-      setProblem(null);
+      setProblem(
+        result.documents.length === 0
+          ? "No supported files were found at that path."
+          : null,
+      );
       knowledge.reload();
       setHits([]);
       setQuery("");
-      setProblem(
-        result.documents.length === 0
-          ? "no supported file was found at that path"
-          : null,
-      );
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));
     } finally {
@@ -143,9 +164,12 @@ function KnowledgePanel() {
 
   return (
     <div className="panel">
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <h2>Retrieval index</h2>
-        <button className="ghost" onClick={() => knowledge.reload()}>
+      <div className="panel-heading">
+        <div>
+          <span className="eyebrow">KNOWLEDGE</span>
+          <h2>Retrieval index</h2>
+        </div>
+        <button className="button button-quiet" onClick={() => knowledge.reload()}>
           Refresh
         </button>
       </div>
@@ -174,89 +198,114 @@ function KnowledgePanel() {
         </div>
       ) : null}
 
-      <div className="row" style={{ marginTop: 12 }}>
-        <input
-          value={entry}
-          placeholder="file or directory to index, comma separated"
-          onChange={(event) => setEntry(event.target.value)}
-          style={{ flex: 1 }}
-        />
-        <button className="action" onClick={() => void ingest()} disabled={busy || !entry.trim()}>
-          {busy ? "indexing…" : "Index"}
-        </button>
+      <div className="form-row">
+        <label className="field-label" htmlFor="knowledge-path">
+          INDEX A FILE OR FOLDER
+        </label>
+        <div className="row">
+          <input
+            id="knowledge-path"
+            aria-label="Files or directories to index"
+            placeholder="/path/to/notes or /path/to/folder"
+            value={entry}
+            onChange={(event) => setEntry(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void ingest();
+              }
+            }}
+            style={{ flex: 1 }}
+          />
+          <button className="button button-primary" onClick={() => void ingest()} disabled={busy || !entry.trim()}>
+            {busy ? "Indexing…" : "Index"}
+          </button>
+        </div>
+        <p className="field-hint">Use a comma to index multiple paths. Indexed passages become available to chat retrieval.</p>
       </div>
 
-      <div className="row" style={{ marginTop: 10 }}>
-        <input
-          value={query}
-          placeholder="search indexed passages"
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              void search();
-            }
-          }}
-          style={{ flex: 1 }}
-        />
-        <button className="ghost" onClick={() => void search()} disabled={!query.trim()}>
-          Search
-        </button>
+      <div className="form-row">
+        <label className="field-label" htmlFor="knowledge-search">
+          SEARCH PASSAGES
+        </label>
+        <div className="row">
+          <input
+            id="knowledge-search"
+            aria-label="Search indexed passages"
+            placeholder="Search your indexed documents"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                void search();
+              }
+            }}
+            style={{ flex: 1 }}
+          />
+          <button className="button button-quiet" onClick={() => void search()} disabled={!query.trim()}>
+            Search
+          </button>
+        </div>
       </div>
-      {problem ? <p className="error">{problem}</p> : null}
+      {problem ? <p className="notice error">{problem}</p> : null}
 
       {hits.length > 0 ? (
-        <table style={{ marginTop: 12 }}>
-          <thead>
-            <tr>
-              <th>score</th>
-              <th>passage</th>
-              <th>text</th>
-            </tr>
-          </thead>
-          <tbody>
-            {hits.map((hit) => (
-              <tr key={hit.chunk_id}>
-                <td>{hit.score.toFixed(3)}</td>
-                <td className="muted">
-                  {hit.title} #{hit.ordinal}
-                </td>
-                <td>{hit.text.slice(0, 240)}</td>
+        <div className="table-scroll">
+          <table className="data-table" style={{ marginTop: 12 }}>
+            <thead>
+              <tr>
+                <th>score</th>
+                <th>passage</th>
+                <th>text</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {hits.map((hit) => (
+                <tr key={hit.chunk_id}>
+                  <td>{hit.score.toFixed(3)}</td>
+                  <td className="muted">
+                    {hit.title} #{hit.ordinal}
+                  </td>
+                  <td>{hit.text.slice(0, 240)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : null}
 
       <h3>Indexed documents</h3>
       {(knowledge.data?.documents ?? []).length === 0 ? (
         <p className="muted">Nothing indexed yet.</p>
       ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>path</th>
-              <th>passages</th>
-              <th>size</th>
-              <th>indexed</th>
-              <th />
-            </tr>
-          </thead>
-          <tbody>
-            {(knowledge.data?.documents ?? []).map((document) => (
-              <tr key={document.id}>
-                <td>{document.path}</td>
-                <td>{formatCount(document.chunks)}</td>
-                <td className="muted">{formatBytes(document.bytes)}</td>
-                <td className="muted">{formatWhen(document.indexed_at)}</td>
-                <td>
-                  <button className="ghost" onClick={() => void forget(document.id)}>
-                    Remove
-                  </button>
-                </td>
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>path</th>
+                <th>passages</th>
+                <th>size</th>
+                <th>indexed</th>
+                <th />
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {(knowledge.data?.documents ?? []).map((document) => (
+                <tr key={document.id}>
+                  <td>{document.path}</td>
+                  <td>{formatCount(document.chunks)}</td>
+                  <td className="muted">{formatBytes(document.bytes)}</td>
+                  <td className="muted">{formatWhen(document.indexed_at)}</td>
+                  <td>
+                    <button className="button button-quiet" onClick={() => void forget(document.id)}>
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
       {knowledge.error ? <p className="error">{knowledge.error}</p> : null}
     </div>

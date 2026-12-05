@@ -69,3 +69,30 @@ export function formatWhen(stamp: number | null | undefined): string {
   const date = new Date(stamp * 1000);
   return date.toLocaleString();
 }
+
+// Clipboard access is not available on every origin, so fall back to a
+// temporary selection instead of failing silently.
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the legacy path.
+  }
+  try {
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    document.body.append(field);
+    field.select();
+    const copied = document.execCommand("copy");
+    field.remove();
+    return copied;
+  } catch {
+    return false;
+  }
+}

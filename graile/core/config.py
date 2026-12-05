@@ -27,11 +27,19 @@ SPECIAL_TOKENS: tuple[str, ...] = (
     "<|bos|>",
     "<|eos|>",
     "<|pad|>",
+    "<|unk|>",
     "<|system|>",
     "<|user|>",
     "<|assistant|>",
+    "<|reasoning|>",
+    "<|answer|>",
     "<|code|>",
     "<|tool|>",
+    "<|result|>",
+    "<|context|>",
+    "<|memory|>",
+    "<|verify|>",
+    "<|correct|>",
     "<|doc|>",
 )
 
@@ -81,7 +89,7 @@ class ParamReport:
 class ModelConfig:
     """Shape of a GraileLM decoder-only transformer."""
 
-    name: str = "graile-mini"
+    name: str = "graile-low"
     vocab_size: int = 16384
     d_model: int = 256
     n_layers: int = 8
@@ -271,7 +279,7 @@ class TokenizerConfig:
     min_frequency: int = 2
     max_train_bytes: int = 32 * 1024 * 1024
     reserved_special: int = 8
-    version: str = "1"
+    version: str = "2"
 
     def __post_init__(self) -> None:
         floor = BASE_VOCAB_SIZE + len(SPECIAL_TOKENS) + self.reserved_special + 64

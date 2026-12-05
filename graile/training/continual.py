@@ -186,6 +186,26 @@ def train_continual(
 
     from graile.architecture.transformer import GraileLM
 
+    streaming_paths = (
+        {
+            key: str(source.path)
+            for key, source in (
+                ("train_path", new_source),
+                ("val_path", val_source),
+                ("replay_path", replay_source),
+            )
+            if source is not None and getattr(source, "path", None) is not None
+        }
+        if getattr(new_source, "name", None) is not None
+        else {}
+    )
+    dataset_info = {
+        "kind": "continual",
+        "replay_fraction": replay_fraction,
+        "name": getattr(new_source, "name", None),
+        **({"streaming": streaming_paths} if streaming_paths else {}),
+    }
+
     trainer = Trainer(
         model=GraileLM(model_config),
         model_config=model_config,
@@ -193,7 +213,7 @@ def train_continual(
         train_source=mixed,
         val_source=val_source,
         tokenizer_info=payload.get("tokenizer") or {},
-        dataset_info={"kind": "continual", "replay_fraction": replay_fraction},
+        dataset_info=dataset_info,
         run_dir=target_dir,
         device=device,
         resume_from=path,

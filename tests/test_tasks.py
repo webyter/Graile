@@ -48,6 +48,17 @@ def test_exact_and_contains_scoring():
     assert score_generation(code, "def add(a, b):\n    return a + b")
     assert not score_generation(code, "def sum(a, b):")
 
+    chat = Task("chat", "hi", "hello|hi|hey", "any")
+    assert score_generation(chat, "Hello! How can I help?")
+    assert score_generation(chat, "hi!")
+    assert not score_generation(chat, "42")
+
+
+def test_chat_tasks_are_available():
+    chat_tasks = select_tasks(("chat",))
+    assert len(chat_tasks) == 5
+    assert {task.set for task in chat_tasks} == {"chat"}
+
 
 def test_task_sets_report_counts_per_set():
     replies = ["4", "42", "6", "25", "def add(a, b):\n    return a + b"]
@@ -58,6 +69,8 @@ def test_task_sets_report_counts_per_set():
     assert arithmetic["tasks"] == 4
     assert arithmetic["correct"] == 4
     assert arithmetic["accuracy"] == 1.0
+    assert generator.prompts[0].startswith("<|bos|><|system|>\n")
+    assert "<|user|>\n2 + 2 =<|eos|>" in generator.prompts[0]
 
     code = reports[1]
     assert code["tasks"] == 3

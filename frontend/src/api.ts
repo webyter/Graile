@@ -72,6 +72,26 @@ export interface EvaluationSummary {
   created_at?: number;
 }
 
+export interface IntelligenceSet {
+  correct: number;
+  tasks: number;
+  accuracy: number;
+}
+
+export interface IntelligenceRecord {
+  recorded_at: number;
+  checkpoint: string | null;
+  run: string | null;
+  task_set: string;
+  overall: IntelligenceSet;
+  sets: Record<string, IntelligenceSet>;
+}
+
+export interface IntelligenceHistory {
+  history: IntelligenceRecord[];
+  latest: IntelligenceRecord | null;
+}
+
 export interface KnowledgeStats {
   documents: number;
   document_bytes: number;
@@ -126,6 +146,7 @@ export interface ChatMessage {
   id?: number;
   role: string;
   content: string;
+  rating?: -1 | 1 | null;
   tokens?: number;
   created_at?: number;
 }
@@ -137,6 +158,12 @@ export interface Conversation {
   created_at: number;
   updated_at: number;
   messages: ChatMessage[];
+}
+
+export interface FeedbackStatus {
+  likes: number;
+  unlikes: number;
+  pairs_ready: number;
 }
 
 export interface ChatModelInfo {
@@ -194,6 +221,7 @@ export interface Overview {
   runs_total: number;
   datasets: DatasetSummary[];
   evaluations: EvaluationSummary[];
+  intelligence: IntelligenceRecord | null;
   knowledge: KnowledgeStats;
   memories: number;
   conversations: number;
@@ -323,6 +351,12 @@ export const api = {
   evaluations: () => request<EvaluationSummary[]>("/api/evaluations"),
   evaluation: (name: string) =>
     request<Record<string, unknown>>(`/api/evaluations/${encodeURIComponent(name)}`),
+  intelligence: () => request<IntelligenceHistory>("/api/intelligence"),
+  runIntelligence: () =>
+    request<{ record: IntelligenceRecord; history: IntelligenceRecord[] }>(
+      "/api/intelligence/run",
+      { method: "POST" },
+    ),
 
   conversations: () => request<ConversationSummary[]>("/api/conversations"),
   conversation: (id: number) => request<Conversation>(`/api/conversations/${id}`),
@@ -334,6 +368,40 @@ export const api = {
   deleteConversation: (id: number) =>
     request<{ deleted: number }>(`/api/conversations/${id}`, { method: "DELETE" }),
   chatModels: () => request<ChatModels>("/api/chat/models"),
+  feedbackStatus: () => request<FeedbackStatus>("/api/feedback/status"),
+  rateReply: (body: {
+    conversation_id: number;
+    assistant_message_id: number;
+    rating: -1 | 1;
+  }) =>
+    request<{ id: number; rating: -1 | 1 }>("/api/feedback/ratings", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  downloadPreferences: async () => {
+    const response = await fetch("/api/feedback/export", { credentials: "same-origin" });
+    if (!response.ok) {
+      let detail = `${response.status} ${response.statusText}`;
+      try {
+        const payload = (await response.json()) as { detail?: unknown };
+        if (typeof payload.detail === "string") {
+          detail = payload.detail;
+        }
+      } catch {
+        // Keep the status line when the error body is not JSON.
+      }
+      throw new ApiError(response.status, detail);
+    }
+
+    const url = URL.createObjectURL(await response.blob());
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "graile-preferences.jsonl";
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  },
 
   memories: (query = "") =>
     request<Memory[]>(`/api/memory?limit=100${query ? `&query=${encodeURIComponent(query)}` : ""}`),

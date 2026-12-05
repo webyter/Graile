@@ -48,7 +48,7 @@ def recommend_training(
     model_cfg: ModelConfig | None = None,
 ) -> dict[str, Any]:
     """Suggest micro-batch, sequence length, accumulation and precision."""
-    model_cfg = model_cfg or get_preset("mini")
+    model_cfg = model_cfg or get_preset("low")
     rationale: list[str] = []
 
     if profile.logical_cores >= 4:

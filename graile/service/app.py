@@ -1,12 +1,11 @@
 """The local FastAPI service.
 
-What it is: one process, one user, one machine, bound to 127.0.0.1. Every
-endpoint reads real state - the SQLite database, the checkpoint directories,
-the dataset manifests, the hardware cache - and nothing is filled in with a
-placeholder number.
+What it is: one process, one user, one machine, bound to 127.0.0.1 by default.
+Remote binds require explicit opt-in, TLS, and password authentication. Every
+endpoint reads actual state from the database, checkpoints, dataset manifests,
+or detected hardware.
 
-What it is not: a hosted API, a multi-user service, or something to expose to
-a network. ``serve`` refuses a non-loopback bind address for that reason.
+What it is not: a hosted API or a multi-user service.
 
 Auth: a password stored as an Argon2id hash, an HttpOnly session cookie, a
 CSRF header on writes and a login rate limit. See ``auth.py`` for why each
@@ -59,6 +58,7 @@ from graile.service.schemas import (
     LoginRequest,
     MemoryCreate,
     PasswordChange,
+    ResponseRating,
 )
 from graile.storage import db as storage_db
 from graile.storage.store import Store
@@ -152,16 +152,43 @@ def _resolve_generator_checkpoint(run: str | None) -> tuple[Path, str]:
 
 
 def _generator_for(app: FastAPI, run: str | None):
-    from graile.training.checkpoint import build_model_from_payload, load_checkpoint
+    from graile.training.checkpoint import (
+        build_model_from_payload,
+        load_checkpoint,
+        validate_checkpoint_tokenizer,
+    )
 
     state = app.state
     with state.model_lock:
         if state.generator is not None and (run is None or state.model_name == run):
             return state.generator
+        if run is None:
+            import os
+
+            backend = os.environ.get("GRAILE_CHAT_BACKEND", "graile").strip().lower()
+            if backend == "pretrained":
+                from graile.inference.pretrained import PretrainedGenerator
+
+                generator = PretrainedGenerator.from_pretrained()
+                state.generator = generator
+                state.model_name = generator.model_id
+                state.model_path = generator.model_id
+                state.model_step = 0
+                log.info("loaded pretrained chat model %s", generator.model_id)
+                return generator
+            if backend != "graile":
+                raise HTTPException(
+                    status_code=500,
+                    detail="GRAILE_CHAT_BACKEND must be 'pretrained' or 'graile'",
+                )
         path, name = _resolve_generator_checkpoint(run)
         payload = load_checkpoint(path)
         model = build_model_from_payload(payload)
         tokenizer, _ = _tokenizer_from_payload(payload)
+        try:
+            validate_checkpoint_tokenizer(payload, tokenizer)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         from graile.inference.engine import Generator
 
         state.generator = Generator(model, tokenizer, device="auto")
@@ -217,6 +244,7 @@ def create_app(
     *,
     require_auth: bool = True,
     credentials: Credentials | None = None,
+    bind_address: str = "127.0.0.1",
 ) -> FastAPI:
     owns_store = store is None
 
@@ -238,6 +266,7 @@ def create_app(
     app.state.store = store
     app.state.require_auth = bool(require_auth)
     app.state.credentials = credentials or Credentials()
+    app.state.bind_address = bind_address
     app.state.login_limiter = RateLimiter(LOGIN_LIMIT, LOGIN_WINDOW)
     app.state.write_limiter = RateLimiter(WRITE_LIMIT, WRITE_WINDOW)
     app.state.generator = None
@@ -390,6 +419,7 @@ def create_app(
             "runs_total": len(runs),
             "datasets": _dataset_summaries(),
             "evaluations": _evaluation_summaries()[:5],
+            "intelligence": _intelligence_latest(),
             "knowledge": store.knowledge_stats(),
             "memories": len(store.list_memories(limit=500)),
             "conversations": len(store.list_conversations(limit=500)),
@@ -431,7 +461,7 @@ def create_app(
             "sessions": Sessions(store.conn).count(),
             "login_limit": {"attempts": LOGIN_LIMIT, "window_s": LOGIN_WINDOW},
             "write_limit": {"attempts": WRITE_LIMIT, "window_s": WRITE_WINDOW},
-            "bind": "127.0.0.1",
+            "bind": request.app.state.bind_address,
             "cookies": {
                 "http_only": True,
                 "same_site": "strict",
@@ -527,6 +557,26 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"no report {name!r}")
         return json.loads(target.read_text(encoding="utf-8"))
 
+    # -- intelligence -------------------------------------------------------
+    @app.get("/api/intelligence")
+    def intelligence(session: dict[str, Any] = Depends(require_session)) -> dict[str, Any]:
+        records = _intelligence_history()
+        return {"history": records, "latest": records[-1] if records else None}
+
+    @app.post("/api/intelligence/run")
+    def intelligence_run(
+        request: Request, session: dict[str, Any] = Depends(require_csrf)
+    ) -> dict[str, Any]:
+        from graile.evaluation.history import append_history, read_history, summarise
+        from graile.evaluation.tasks import evaluate_task_sets
+
+        generator = _generator_for(request.app, None)
+        path, name = _resolve_generator_checkpoint(None)
+        reports = evaluate_task_sets(generator, sets=None, max_new_tokens=24)
+        record = summarise(reports, checkpoint=path, run=name)
+        append_history(record)
+        return {"record": record, "history": read_history(limit=30)}
+
     # -- chat ---------------------------------------------------------------
     @app.get("/api/chat/models")
     def chat_models(
@@ -567,7 +617,7 @@ def create_app(
         context = store.context_for(body.message) if body.use_context else []
         started = time.perf_counter()
         try:
-            reply, tokens = await asyncio.to_thread(
+            reply, tokens, tool = await asyncio.to_thread(
                 _complete,
                 request.app,
                 body,
@@ -586,6 +636,7 @@ def create_app(
             "tokens": tokens,
             "seconds": round(time.perf_counter() - started, 3),
             "context": context,
+            "tool": tool,
             "model": {"run": request.app.state.model_name, "step": request.app.state.model_step},
         }
 
@@ -651,6 +702,57 @@ def create_app(
         if not removed:
             raise HTTPException(status_code=404, detail="conversation not found")
         return {"deleted": conversation_id}
+
+    @app.get("/api/feedback/status")
+    def feedback_status(
+        request: Request, session: dict[str, Any] = Depends(require_session)
+    ) -> dict[str, int]:
+        return store_of(request).feedback_summary()
+
+    @app.post("/api/feedback/ratings")
+    def rate_response(
+        request: Request,
+        body: ResponseRating,
+        session: dict[str, Any] = Depends(require_csrf),
+    ) -> dict[str, Any]:
+        try:
+            rating = store_of(request).rate_response(
+                body.conversation_id, body.assistant_message_id, body.rating
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if rating is None:
+            raise HTTPException(status_code=404, detail="assistant message not found")
+        return rating
+
+    @app.get("/api/feedback/export")
+    def export_feedback(
+        request: Request, session: dict[str, Any] = Depends(require_session)
+    ) -> Response:
+        pairs = store_of(request).preference_pairs()
+        if not pairs:
+            raise HTTPException(
+                status_code=409,
+                detail="no prompt has both a like and an unlike rating yet",
+            )
+        lines = [
+            json.dumps(
+                {
+                    "prompt": item["prompt"],
+                    "chosen": item["chosen"],
+                    "rejected": item["rejected"],
+                    "liked_message_id": item["liked_message_id"],
+                    "unliked_message_id": item["unliked_message_id"],
+                },
+                ensure_ascii=False,
+            )
+            for item in pairs
+        ]
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="application/x-ndjson",
+            headers={"Content-Disposition": 'attachment; filename="graile-preferences.jsonl"'},
+        )
 
     # -- memory -------------------------------------------------------------
     @app.get("/api/memory")
@@ -756,18 +858,80 @@ def create_app(
 # --------------------------------------------------------------------------
 # helpers behind the endpoints
 # --------------------------------------------------------------------------
+def _tool_reply(message: str) -> tuple[str, dict[str, Any]] | None:
+    from graile.tools.calculator import CalculatorError, try_calculate_prompt
+    from graile.tools.dates import DateTimeToolError, try_datetime_prompt
+    from graile.tools.units import UnitConversionError, try_convert_prompt
+
+    try:
+        conversion = try_convert_prompt(message)
+    except UnitConversionError as exc:
+        return (
+            f"I couldn't safely convert those units: {exc}.",
+            {"name": "unit_conversion", "verified": False, "error": str(exc)},
+        )
+    if conversion is not None:
+        return (
+            conversion.answer,
+            {
+                "name": "unit_conversion",
+                "verified": True,
+                "expression": conversion.expression,
+            },
+        )
+    try:
+        date_result = try_datetime_prompt(message)
+    except DateTimeToolError as exc:
+        return (
+            f"I couldn't safely calculate that date: {exc}.",
+            {"name": "date_time", "verified": False, "error": str(exc)},
+        )
+    if date_result is not None:
+        return (
+            date_result.answer,
+            {
+                "name": "date_time",
+                "verified": True,
+                "expression": date_result.expression,
+            },
+        )
+    try:
+        calculation = try_calculate_prompt(message)
+    except CalculatorError as exc:
+        return (
+            f"I couldn't safely evaluate that expression: {exc}.",
+            {"name": "calculator", "verified": False, "error": str(exc)},
+        )
+    if calculation is None:
+        return None
+    return (
+        calculation.answer,
+        {
+            "name": "calculator",
+            "verified": True,
+            "expression": calculation.expression,
+        },
+    )
+
+
 def _complete(
     app: FastAPI,
     body: ChatRequest,
     history: list[dict[str, str]],
     context: list[dict[str, Any]],
-) -> tuple[str, int]:
+) -> tuple[str, int, dict[str, Any] | None]:
     from graile.inference.chat import format_prompt
     from graile.inference.engine import SamplingParams
 
+    tool_result = _tool_reply(body.message)
+    if tool_result is not None:
+        reply, tool = tool_result
+        return reply, 0, tool
     generator = _generator_for(app, body.run)
     system = _system_with_context(context)
-    prompt = format_prompt(history + [body.message], system=system)
+    prompt = format_prompt(
+        history + [{"role": "user", "content": body.message}], system=system
+    )
     params = SamplingParams(
         max_new_tokens=body.max_new_tokens,
         temperature=body.temperature,
@@ -775,7 +939,7 @@ def _complete(
         top_p=body.top_p,
     )
     reply = generator.generate(prompt, params)
-    return reply, len(generator.tokenizer.encode(reply, allow_special=True))
+    return reply, len(generator.tokenizer.encode(reply, allow_special=True)), None
 
 
 def _chat_events(app: FastAPI, body: ChatRequest) -> Iterator[str]:
@@ -789,13 +953,33 @@ def _chat_events(app: FastAPI, body: ChatRequest) -> Iterator[str]:
         context = store.context_for(body.message) if body.use_context else []
         yield _event("conversation", {"conversation_id": conversation_id})
         yield _event("context", {"items": context})
+        tool_result = _tool_reply(body.message)
+        if tool_result is not None:
+            reply, tool = tool_result
+            yield _event("tool", tool)
+            store.add_message(conversation_id, "user", body.message)
+            assistant_message = store.add_message(conversation_id, "assistant", reply, tokens=0)
+            yield _event("token", {"text": reply})
+            yield _event(
+                "done",
+                {
+                    "conversation_id": conversation_id,
+                    "assistant_message_id": (
+                        int(assistant_message["id"]) if assistant_message is not None else None
+                    ),
+                    "text": reply,
+                    "tool": tool,
+                    "seconds": round(time.perf_counter() - started, 3),
+                },
+            )
+            return
         generator = _generator_for(app, body.run)
         yield _event(
             "model",
             {"run": app.state.model_name, "step": app.state.model_step},
         )
         system = _system_with_context(context)
-        prompt = format_prompt(history + [body.message], system=system)
+        prompt = format_prompt(history + [{"role": "user", "content": body.message}], system=system)
         params = SamplingParams(
             max_new_tokens=body.max_new_tokens,
             temperature=body.temperature,
@@ -808,7 +992,7 @@ def _chat_events(app: FastAPI, body: ChatRequest) -> Iterator[str]:
             parts.append(chunk)
             yield _event("token", {"text": chunk})
         reply = "".join(parts)
-        store.add_message(
+        assistant_message = store.add_message(
             conversation_id,
             "assistant",
             reply,
@@ -818,7 +1002,11 @@ def _chat_events(app: FastAPI, body: ChatRequest) -> Iterator[str]:
             "done",
             {
                 "conversation_id": conversation_id,
+                "assistant_message_id": (
+                    int(assistant_message["id"]) if assistant_message is not None else None
+                ),
                 "text": reply,
+                "tool": None,
                 "seconds": round(time.perf_counter() - started, 3),
             },
         )
@@ -897,6 +1085,20 @@ def _evaluation_summaries() -> list[dict[str, Any]]:
             }
         )
     return found
+
+
+def _intelligence_history(limit: int = 30) -> list[dict[str, Any]]:
+    from graile.evaluation.history import read_history
+
+    try:
+        return read_history(limit=limit)
+    except OSError:
+        return []
+
+
+def _intelligence_latest() -> dict[str, Any] | None:
+    records = _intelligence_history(limit=1)
+    return records[-1] if records else None
 
 
 def _benchmark_summaries() -> list[dict[str, Any]]:

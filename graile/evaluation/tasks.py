@@ -10,6 +10,8 @@ the prompts and the expected answers never change.
   execution: generated code is never run in this repository, so the fragment is
   what can honestly be checked.
 * **instruction** - a one-word answer with the format stated in the prompt.
+* **chat** - a greeting or identity question, scored on any acceptable phrase
+  (``hello|hi|hey`` and so on) so a natural reply is not failed for wording.
 
 ``contamination`` answers the other question: do these prompts already appear in
 the training text? It compares token n-grams of every prompt with every
@@ -24,6 +26,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
+from graile.inference.chat import format_prompt
 from graile.inference.engine import Generator, SamplingParams
 from graile.tokenizer.vocab import Tokenizer
 
@@ -39,6 +42,11 @@ class Task:
 
 
 TASKS: tuple[Task, ...] = (
+    Task("chat", "hi", "hello|hi|hey|greetings", "any"),
+    Task("chat", "hello", "hello|hi|hey|greetings", "any"),
+    Task("chat", "who are you?", "graile|language model|assistant", "any"),
+    Task("chat", "how are you?", "good|well|fine|great", "any"),
+    Task("chat", "what can you do?", "help|answer|write|explain|assist", "any"),
     Task("arithmetic", "2 + 2 =", "4", "exact"),
     Task("arithmetic", "7 * 6 =", "42", "exact"),
     Task("arithmetic", "15 - 9 =", "6", "exact"),
@@ -50,7 +58,7 @@ TASKS: tuple[Task, ...] = (
     Task("instruction", "Answer in one word. What is the opposite of hot?", "cold", "contains"),
 )
 
-TASK_SETS = ("arithmetic", "code", "instruction")
+TASK_SETS = ("chat", "arithmetic", "code", "instruction")
 
 
 def normalise(text: str) -> str:
@@ -81,10 +89,17 @@ def select_tasks(sets: Sequence[str] | None = None) -> list[Task]:
 
 
 def score_generation(task: Task, generated: str) -> bool:
-    """Exact first-word match, or the required fragment for a code task."""
+    """Exact first-word match, a required fragment, or any acceptable phrase."""
+    text = normalise(generated)
     if task.mode == "exact":
         return first_word(generated) == normalise(task.expected)
-    return normalise(task.expected) in normalise(generated)
+    if task.mode == "any":
+        return any(
+            normalise(option) in text
+            for option in task.expected.split("|")
+            if option.strip()
+        )
+    return normalise(task.expected) in text
 
 
 def evaluate_task_sets(
@@ -106,7 +121,7 @@ def evaluate_task_sets(
     )
     grouped: dict[str, list[dict[str, object]]] = {}
     for task in chosen:
-        generated = generator.generate(task.prompt, params)
+        generated = generator.generate(format_prompt(task.prompt), params)
         grouped.setdefault(task.set, []).append(
             {
                 "prompt": task.prompt,

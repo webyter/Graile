@@ -13,6 +13,7 @@ class CosineScheduler:
         warmup_steps: int,
         max_steps: int,
         min_lr_ratio: float = 0.1,
+        start_step: int = 0,
     ) -> None:
         if base_lr <= 0:
             raise ValueError("base_lr must be positive")
@@ -28,14 +29,21 @@ class CosineScheduler:
         self.warmup_steps = int(warmup_steps)
         self.max_steps = int(max_steps)
         self.min_lr = self.base_lr * float(min_lr_ratio)
+        self.start_step = int(start_step)
         self.step_index = 0
 
     def lr_at(self, step: int) -> float:
         if step < 0:
             raise ValueError("step cannot be negative")
-        if self.warmup_steps and step < self.warmup_steps:
-            return self.base_lr * float(step + 1) / float(self.warmup_steps)
-        progress = (step - self.warmup_steps) / max(1, self.max_steps - self.warmup_steps)
+        relative_step = step - self.start_step
+        if relative_step < 0:
+            raise ValueError("step cannot be before the schedule start")
+        if self.warmup_steps and relative_step < self.warmup_steps:
+            return self.base_lr * float(relative_step + 1) / float(self.warmup_steps)
+        total_steps = self.max_steps - self.start_step
+        progress = (relative_step - self.warmup_steps) / max(
+            1, total_steps - self.warmup_steps
+        )
         progress = min(1.0, max(0.0, progress))
         coefficient = 0.5 * (1.0 + math.cos(math.pi * progress))
         return self.min_lr + (self.base_lr - self.min_lr) * coefficient
@@ -51,6 +59,7 @@ class CosineScheduler:
             "warmup_steps": self.warmup_steps,
             "max_steps": self.max_steps,
             "min_lr": self.min_lr,
+            "start_step": self.start_step,
             "step_index": self.step_index,
         }
 
@@ -59,6 +68,7 @@ class CosineScheduler:
         self.warmup_steps = int(state.get("warmup_steps", self.warmup_steps))
         self.max_steps = int(state.get("max_steps", self.max_steps))
         self.min_lr = float(state.get("min_lr", self.min_lr))
+        self.start_step = int(state.get("start_step", self.start_step))
         self.step_index = int(state.get("step_index", 0))
 
     def __repr__(self) -> str:

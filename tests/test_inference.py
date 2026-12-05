@@ -115,6 +115,7 @@ def test_supervised_mask_only_covers_assistant(tokenizer):
     trained = [token for token, label in zip(ids, labels, strict=True) if label != -100]
     assert trained, "assistant tokens must be trained"
     assert tokenizer.encode("what is 2+2?")[0] not in trained
+    assert tokenizer.eos_id in trained, "assistant turns must teach the model when to stop"
 
 
 def test_warmup_reports_milliseconds(tiny_model, tokenizer):

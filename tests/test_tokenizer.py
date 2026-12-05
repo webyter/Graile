@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from graile.core.config import TokenizerConfig
+from graile.core.config import SPECIAL_TOKENS, TokenizerConfig
 from graile.tokenizer.bpe import pretokenize
 from graile.tokenizer.vocab import Tokenizer
 
@@ -62,11 +62,24 @@ def test_specials_are_plain_text_when_disallowed(tokenizer: Tokenizer):
 
 def test_ids_layout(tokenizer: Tokenizer):
     assert tokenizer.vocab_size == 512
-    assert tokenizer.n_merges == 512 - 256 - 9 - 8
+    assert tokenizer.n_merges == 512 - 256 - len(SPECIAL_TOKENS) - 8
     assert tokenizer.bos_id == 256 + tokenizer.n_merges
     assert tokenizer.eos_id == tokenizer.bos_id + 1
     assert tokenizer.pad_id == tokenizer.bos_id + 2
     assert max(tokenizer.special_to_id.values()) < tokenizer.vocab_size
+
+
+def test_reasoning_control_tokens_are_in_new_tokenizers(tokenizer: Tokenizer):
+    assert {
+        "<|unk|>",
+        "<|reasoning|>",
+        "<|answer|>",
+        "<|result|>",
+        "<|context|>",
+        "<|memory|>",
+        "<|verify|>",
+        "<|correct|>",
+    }.issubset(tokenizer.special_to_id)
 
 
 def test_save_load_preserves_everything(tokenizer: Tokenizer, tmp_path):

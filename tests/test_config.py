@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from graile.core.config import ModelConfig, TokenizerConfig, TrainConfig, human_count
+from graile.core.config import (
+    SPECIAL_TOKENS,
+    ModelConfig,
+    TokenizerConfig,
+    TrainConfig,
+    human_count,
+)
 from graile.core.presets import PRESETS, get_preset, preset_table
 
 
@@ -13,17 +19,15 @@ def test_presets_are_valid_and_ordered():
     assert [row["preset"] for row in rows] == list(PRESETS)
     counts = [row["exact"] for row in rows]
     assert counts == sorted(counts), "presets should increase in size"
-    assert counts[0] < 5_000_000
+    assert 8_000_000 < counts[0] < 15_000_000
     assert counts[-1] > 3_000_000_000
 
 
 def test_preset_matches_target_ranges():
-    mini_s = get_preset("mini-s").num_params().total
-    mini = get_preset("mini").num_params().total
+    low = get_preset("low").num_params().total
     medium = get_preset("medium").num_params().total
     high = get_preset("high").num_params().total
-    assert 1_000_000 < mini_s < 5_000_000
-    assert 8_000_000 < mini < 15_000_000
+    assert 8_000_000 < low < 15_000_000
     assert 50_000_000 < medium < 500_000_000
     assert 900_000_000 < high < 1_600_000_000
 
@@ -64,18 +68,22 @@ def test_train_config_validation_and_tokens_per_step():
 
 def test_tokenizer_config_budget():
     config = TokenizerConfig(vocab_size=512, reserved_special=8)
-    assert config.num_merges == 512 - 256 - 9 - 8
+    assert config.num_merges == 512 - 256 - len(SPECIAL_TOKENS) - 8
     assert len(config.reserved_tokens) == 8
     with pytest.raises(ValueError):
         TokenizerConfig(vocab_size=300)
 
 
 def test_roundtrip_dict():
-    config = get_preset("mini-s")
+    config = get_preset("low")
     restored = ModelConfig.from_dict(config.to_dict())
     assert restored.fingerprint() == config.fingerprint()
     with pytest.raises(ValueError):
         ModelConfig.from_dict({"nonsense": 1})
+    with pytest.raises(KeyError):
+        get_preset("mini-s")
+    with pytest.raises(KeyError):
+        get_preset("mini")
 
 
 def test_human_count():

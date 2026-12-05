@@ -7,6 +7,7 @@ FastAPI's TestClient, so routing, dependencies and cookies are exercised too.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,61 @@ def test_conversations_are_created_and_deleted_over_http(service):
     assert client.get(f"/api/conversations/{created['id']}").status_code == 404
 
 
+def test_chat_ratings_export_matched_preference_pairs(service):
+    client, store = service
+    csrf = _login(client)
+    answers = []
+    for answer_text in ("Five.", "Four."):
+        conversation = store.create_conversation()
+        store.add_message(conversation["id"], "user", "What is two plus two?")
+        answers.append((conversation, store.add_message(
+            conversation["id"], "assistant", answer_text
+        )))
+    body = {
+        "conversation_id": answers[0][0]["id"],
+        "assistant_message_id": answers[0][1]["id"],
+        "rating": -1,
+    }
+
+    assert client.post("/api/feedback/ratings", json=body).status_code == 403
+    saved = client.post(
+        "/api/feedback/ratings", json=body, headers={"X-CSRF-Token": csrf}
+    )
+    assert saved.status_code == 200
+    assert client.get("/api/feedback/status").json() == {
+        "likes": 0, "unlikes": 1, "pairs_ready": 0
+    }
+    liked = client.post(
+        "/api/feedback/ratings",
+        json={
+            "conversation_id": answers[1][0]["id"],
+            "assistant_message_id": answers[1][1]["id"],
+            "rating": 1,
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert liked.status_code == 200
+    assert client.get("/api/feedback/status").json() == {
+        "likes": 1, "unlikes": 1, "pairs_ready": 1
+    }
+
+    exported = client.get("/api/feedback/export")
+    assert exported.status_code == 200
+    record = json.loads(exported.text)
+    assert record["prompt"] == "What is two plus two?"
+    assert record["chosen"] == "Four."
+    assert record["rejected"] == "Five."
+    messages = client.get(f"/api/conversations/{answers[0][0]['id']}").json()["messages"]
+    assert messages[-1]["rating"] == -1
+
+    invalid = client.post(
+        "/api/feedback/ratings",
+        json={**body, "rating": 0},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert invalid.status_code == 422
+
+
 def test_knowledge_is_ingested_and_searched_over_http(service, tmp_path: Path):
     client, store = service
     csrf = _login(client)
@@ -162,6 +218,155 @@ def test_chat_without_a_checkpoint_answers_409(service):
     assert "no training run" in response.json()["detail"]
 
 
+def test_chat_uses_local_calculator_without_loading_a_model(service, monkeypatch):
+    client, store = service
+    csrf = _login(client)
+    monkeypatch.setattr(
+        "graile.service.app._generator_for",
+        lambda *args: pytest.fail("arithmetic should not invoke a language model"),
+    )
+
+    response = client.post(
+        "/api/chat",
+        json={"message": "What is 17 plus 26?", "use_context": False},
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["reply"] == "17 + 26 = 43"
+    assert payload["tool"] == {
+        "name": "calculator",
+        "verified": True,
+        "expression": "17 + 26",
+    }
+    saved = store.conversation(payload["conversation_id"])["messages"][-1]
+    assert saved["content"] == payload["reply"]
+
+
+def test_chat_uses_exact_unit_conversion_without_loading_a_model(service, monkeypatch):
+    client, _ = service
+    csrf = _login(client)
+    monkeypatch.setattr(
+        "graile.service.app._generator_for",
+        lambda *args: pytest.fail("unit conversion should not invoke a language model"),
+    )
+
+    response = client.post(
+        "/api/chat",
+        json={"message": "Convert 1 mile to km", "use_context": False},
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["reply"] == "1 mi = 1.609344 km"
+    assert payload["tool"] == {
+        "name": "unit_conversion",
+        "verified": True,
+        "expression": "1 mi to km",
+    }
+
+
+def test_chat_uses_deterministic_date_tool_without_loading_a_model(service, monkeypatch):
+    client, _ = service
+    csrf = _login(client)
+    monkeypatch.setattr(
+        "graile.service.app._generator_for",
+        lambda *args: pytest.fail("date arithmetic should not invoke a language model"),
+    )
+
+    response = client.post(
+        "/api/chat",
+        json={"message": "What day of the week is 2026-12-04?", "use_context": False},
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["reply"] == "2026-12-04 is a Friday."
+    assert payload["tool"] == {
+        "name": "date_time",
+        "verified": True,
+        "expression": "weekday(2026-12-04)",
+    }
+
+
+def test_streamed_calculation_reports_tool_and_result(service, monkeypatch):
+    client, _ = service
+    csrf = _login(client)
+    monkeypatch.setattr(
+        "graile.service.app._generator_for",
+        lambda *args: pytest.fail("arithmetic should not invoke a language model"),
+    )
+
+    response = client.post(
+        "/api/chat/stream",
+        json={"message": "What is 2 + 2?", "use_context": False},
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 200
+    assert "event: tool" in response.text
+    assert "2 + 2 = 4" in response.text
+    assert "event: error" not in response.text
+
+
+def test_streamed_unit_conversion_reports_tool_and_result(service, monkeypatch):
+    client, _ = service
+    csrf = _login(client)
+    monkeypatch.setattr(
+        "graile.service.app._generator_for",
+        lambda *args: pytest.fail("unit conversion should not invoke a language model"),
+    )
+
+    response = client.post(
+        "/api/chat/stream",
+        json={"message": "Convert 32 F to C", "use_context": False},
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 200
+    assert "event: tool" in response.text
+    assert "32 °F = 0 °C" in response.text
+    assert "event: error" not in response.text
+
+
+def test_streamed_reply_includes_its_saved_message_id(service, monkeypatch):
+    client, store = service
+    csrf = _login(client)
+
+    class Tokenizer:
+        def encode(self, text, allow_special=True):
+            return [1]
+
+    class Generator:
+        tokenizer = Tokenizer()
+
+        def stream(self, prompt, params):
+            yield "Five."
+
+    monkeypatch.setattr(
+        "graile.service.app._generator_for", lambda app, run: Generator()
+    )
+    monkeypatch.setattr("graile.service.app._system_with_context", lambda items: "")
+    response = client.post(
+        "/api/chat/stream",
+        json={"message": "What is two plus two?", "use_context": False},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 200
+    assert "event: error" not in response.text, response.text
+    done_event = next(
+        block for block in response.text.split("\n\n") if block.startswith("event: done")
+    )
+    payload = json.loads(next(line[6:] for line in done_event.splitlines() if line.startswith("data:")))
+    conversation = store.conversation(payload["conversation_id"])
+    assistant = conversation["messages"][-1]
+    assert assistant["role"] == "assistant"
+    assert payload["assistant_message_id"] == assistant["id"]
+
+
 def test_system_and_security_report_real_state(service):
     client, _ = service
     _login(client)
@@ -180,6 +385,36 @@ def test_system_and_security_report_real_state(service):
     )
     assert backup.status_code == 200
     assert Path(backup.json()["path"]).exists()
+
+
+def test_security_reports_configured_bind_address(tmp_path: Path):
+    store = Store(db.connect(tmp_path / "service.db"))
+    credentials = Credentials(tmp_path / "service.json")
+    credentials.set_password(PASSWORD)
+    application = create_app(
+        store=store,
+        require_auth=True,
+        credentials=credentials,
+        bind_address="0.0.0.0",
+    )
+    with TestClient(application) as client:
+        _login(client)
+        assert client.get("/api/security").json()["bind"] == "0.0.0.0"
+    store.close()
+
+
+def test_intelligence_history_starts_empty_and_is_in_the_overview(
+    service, tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("GRAILE_HOME", str(tmp_path))
+    client, _ = service
+    _login(client)
+    response = client.get("/api/intelligence")
+    assert response.status_code == 200
+    assert response.json() == {"history": [], "latest": None}
+    overview = client.get("/api/overview")
+    assert overview.status_code == 200
+    assert overview.json()["intelligence"] is None
 
 
 def test_password_change_invalidates_the_session(service):

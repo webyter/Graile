@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,67 @@ def test_migration_is_idempotent(tmp_path: Path):
     assert db.current_version(conn) == db.LATEST_VERSION
     counts = db.table_counts(conn)
     assert counts["runs"] == 0 and counts["memories"] == 0
+    conn.close()
+
+
+def test_v1_database_migrates_without_losing_conversations(tmp_path: Path):
+    path = tmp_path / "v1.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
+    )
+    for statement in db.V1_STATEMENTS:
+        conn.execute(statement)
+    conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (1, 0)")
+    conn.execute(
+        "INSERT INTO conversations(title, model, created_at, updated_at) VALUES ('keep', '', 1, 1)"
+    )
+    conn.commit()
+    conn.close()
+
+    conn = db.connect(path)
+    assert db.current_version(conn) == db.LATEST_VERSION
+    assert conn.execute("SELECT title FROM conversations").fetchone()["title"] == "keep"
+    assert db.table_counts(conn)["feedback_corrections"] == 0
+    assert db.table_counts(conn)["response_ratings"] == 0
+    conn.close()
+
+
+def test_v2_corrections_migrate_to_unlike_ratings(tmp_path: Path):
+    path = tmp_path / "v2.db"
+    conn = sqlite3.connect(path)
+    for statement in db.V1_STATEMENTS + db.V2_STATEMENTS:
+        conn.execute(statement)
+    conn.execute(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)"
+    )
+    conn.executemany(
+        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, 0)",
+        [(1,), (2,)],
+    )
+    conn.execute(
+        "INSERT INTO conversations(title, created_at, updated_at) VALUES ('keep', 1, 1)"
+    )
+    conn.execute(
+        "INSERT INTO messages(conversation_id, role, content, created_at) "
+        "VALUES (1, 'user', 'What is two plus two?', 2)"
+    )
+    conn.execute(
+        "INSERT INTO messages(conversation_id, role, content, created_at) "
+        "VALUES (1, 'assistant', 'Five.', 3)"
+    )
+    conn.execute(
+        "INSERT INTO feedback_corrections "
+        "(conversation_id, assistant_message_id, prompt, original_response, correction, "
+        "created_at, updated_at) VALUES (1, 2, 'What is two plus two?', 'Five.', 'Four.', 4, 5)"
+    )
+    conn.commit()
+    conn.close()
+
+    conn = db.connect(path)
+    row = conn.execute("SELECT prompt, response, rating FROM response_ratings").fetchone()
+    assert tuple(row) == ("What is two plus two?", "Five.", -1)
+    assert db.table_counts(conn)["feedback_corrections"] == 1
     conn.close()
 
 
@@ -83,6 +145,36 @@ def test_conversations_keep_messages_and_delete_them(tmp_path: Path):
         assert store.delete_conversation(created["id"])
         assert store.conversation(created["id"]) is None
         assert store.counts()["messages"] == 0, "messages go with the conversation"
+
+
+def test_ratings_form_same_prompt_preference_pairs_and_cascade(tmp_path: Path):
+    with _store(tmp_path) as store:
+        conversations = []
+        answers = []
+        for answer_text in ("Five.", "Four."):
+            conversation = store.create_conversation()
+            conversations.append(conversation)
+            store.add_message(conversation["id"], "user", "What is two plus two?")
+            answers.append(store.add_message(conversation["id"], "assistant", answer_text))
+
+        assert store.rate_response(
+            conversations[0]["id"], answers[0]["id"], -1
+        )["rating"] == -1
+        assert store.rate_response(
+            conversations[1]["id"], answers[1]["id"], 1
+        )["rating"] == 1
+        assert store.feedback_summary() == {"likes": 1, "unlikes": 1, "pairs_ready": 1}
+        pair = store.preference_pairs()[0]
+        assert pair["prompt"] == "What is two plus two?"
+        assert pair["chosen"] == "Four."
+        assert pair["rejected"] == "Five."
+        assert store.conversation(conversations[0]["id"])["messages"][-1]["rating"] == -1
+        assert store.rate_response(conversations[0]["id"], 99999, 1) is None
+        with pytest.raises(ValueError, match="rating"):
+            store.rate_response(conversations[0]["id"], answers[0]["id"], 0)
+
+        store.delete_conversation(conversations[0]["id"])
+        assert store.feedback_summary() == {"likes": 1, "unlikes": 0, "pairs_ready": 0}
 
 
 def test_sync_imports_real_metrics_once(tmp_path: Path, graile_home: Path):

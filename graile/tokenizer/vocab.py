@@ -41,7 +41,7 @@ class Tokenizer:
         self,
         merges: Sequence[tuple[int, int]],
         special_tokens: Sequence[str] | None = None,
-        version: str = "1",
+        version: str = "2",
         config: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
