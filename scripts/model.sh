@@ -46,7 +46,7 @@ PY
     ;;
   help|-h|--help)
     cat <<'EOF'
-Usage: ./scripts/model.sh <command> [args]
+Usage: ./go <command> [args]
 
 Commands:
   chat                         Chat with the active model
@@ -58,15 +58,15 @@ Commands:
   status                       Show active model and runs
 
 Examples:
-  ./scripts/model.sh chat
-  ./scripts/model.sh finetune datasets/processed/chat-sft-v1.jsonl graile-0.5 200
-  ./scripts/model.sh check graile-0.4
-  ./scripts/model.sh ask --checkpoint checkpoints/graile-0.4/model.pt --prompt "User: hi\nAssistant:"
+  ./go chat
+  ./go finetune datasets/processed/chat-sft-v1.jsonl graile-0.5 200
+  ./go check graile-0.4
+  ./go ask --checkpoint checkpoints/graile-0.4/model.pt --prompt "User: hi\nAssistant:"
 EOF
     ;;
   *)
     echo "Unknown command: $cmd" >&2
-    ./scripts/model.sh help >&2
+    ./go help >&2
     exit 2
     ;;
 esac
