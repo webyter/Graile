@@ -1,0 +1,5 @@
+# Optional PyTorch fallback backend (GRAILE_BACKEND=transformers).
+# Install torch from the CPU wheel index first:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.4
+transformers>=4.44

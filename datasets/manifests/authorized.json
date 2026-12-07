@@ -1,9 +1,0 @@
-[
-  {
-    "name": "wikipedia-en-shard05",
-    "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/main/20231101.en/train-00005-of-00041.parquet",
-    "size_bytes": 243974056,
-    "license": "CC-BY-SA-3.0 / GFDL",
-    "authorized_at": 1796402138.2737172
-  }
-]

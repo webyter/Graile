@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Graile — a local AI you can run</title>
+  <meta name="description" content="Graile runs a language model on this computer, with optional online lookup." />
+  <meta name="theme-color" content="#f6f4f0" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%23ff9a62'/%3E%3Cstop offset='1' stop-color='%23d94f24'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath fill='%23fff' d='M16 5c1.7 5 6.5 6.6 6.5 12.2A6.5 6.5 0 1 1 9.5 17c0-2.4 1.6-4 2.4-5.6 0 2.4 1.6 3.2 2.4 3.2.8-3.2-.8-6.4 1.7-9.6z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-compose" viewBox="0 0 24 24"><path d="M12 20h8"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4l10-10-4-4L4 16zM14 6l4 4"/></symbol>
+    <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3v3M14 3v3M10 18v3M14 18v3M3 10h3M3 14h3M18 10h3M18 14h3"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-brain" viewBox="0 0 24 24"><path d="M9.5 4A3.5 3.5 0 0 0 6 7.5c0 .6.1 1.1.4 1.6A3.5 3.5 0 0 0 5 12.3 3.5 3.5 0 0 0 8.5 16H10V4zM14.5 4A3.5 3.5 0 0 1 18 7.5c0 .6-.1 1.1-.4 1.6A3.5 3.5 0 0 1 19 12.3 3.5 3.5 0 0 1 15.5 16H14V4z"/><path d="M12 4v16"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L15 6"/></symbol>
+    <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.5 6.5a4.5 4.5 0 0 0 5.9 5.9L11 21.8l-4.8-4.8L15.6 7.6a4.5 4.5 0 0 1-1.1-1.1z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.2 2.4 3.3 5 3.3 8s-1.1 5.6-3.3 8c-2.2-2.4-3.3-5-3.3-8s1.1-5.6 3.3-8z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  </svg>
+
+  <div id="app">
+    <nav id="rail" aria-label="Primary">
+      <div class="rail-group">
+        <button id="rail-new" class="rail-btn is-active" type="button" aria-label="New chat" title="New chat">
+          <svg class="icon"><use href="#i-compose"/></svg>
+        </button>
+        <button id="rail-search" class="rail-btn" type="button" aria-label="Search chats" title="Search chats">
+          <svg class="icon"><use href="#i-search"/></svg>
+        </button>
+      </div>
+      <div class="rail-group rail-bottom">
+        <button id="theme-btn" class="rail-btn" type="button" aria-label="Toggle theme" title="Toggle theme">
+          <svg class="icon"><use href="#i-sun"/></svg>
+        </button>
+        <button id="settings-btn" class="rail-btn" type="button" aria-label="Settings" title="Settings">
+          <svg class="icon"><use href="#i-sliders"/></svg>
+        </button>
+        <button id="avatar" class="avatar" type="button" aria-label="Local workspace" title="Local workspace">G</button>
+      </div>
+    </nav>
+
+    <aside id="sidebar" aria-label="Chat history">
+      <div class="sidebar-head">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32"><path d="M16 3c2 5.6 7.2 7.4 7.2 13.7a7.2 7.2 0 1 1-14.4 0c0-2.7 1.8-4.5 2.7-6.3 0 2.7 1.8 3.6 2.7 3.6.9-3.6-.9-7.2 1.8-11z"/></svg>
+          </span>
+          <span class="brand-name">Graile</span>
+        </div>
+        <button id="new-chat" class="icon-btn" type="button" aria-label="New chat" title="New chat">
+          <svg class="icon"><use href="#i-compose"/></svg>
+        </button>
+      </div>
+
+      <label class="search-box" for="search">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <input id="search" type="search" aria-keyshortcuts="Meta+K Control+K" placeholder="Search chats" autocomplete="off" spellcheck="false" />
+      </label>
+
+      <div id="conversations" class="conversations"></div>
+
+      <div class="sidebar-foot">
+        <button id="settings-btn-2" class="foot-btn" type="button">
+          <svg class="icon"><use href="#i-sliders"/></svg>
+          <span>Settings</span>
+        </button>
+        <span class="local-badge"><span class="status-dot" data-state="ready"></span>Local</span>
+      </div>
+    </aside>
+
+    <div id="scrim" hidden></div>
+
+    <main id="main" class="empty">
+      <header id="topbar">
+        <button id="menu-btn" class="icon-btn" type="button" aria-label="Open sidebar" aria-controls="sidebar" aria-expanded="false">
+          <svg class="icon"><use href="#i-menu"/></svg>
+        </button>
+        <h1 id="chat-title">New chat</h1>
+        <div class="topbar-actions">
+          <span id="status-chip" class="status-chip" data-state="loading" title="Model status">
+            <span class="status-dot"></span>
+            <span id="status-text">Loading</span>
+          </span>
+          <button id="export-btn" class="icon-btn" type="button" aria-label="Export chat" title="Export as Markdown">
+            <svg class="icon"><use href="#i-download"/></svg>
+          </button>
+          <div class="menu-anchor">
+            <button id="more-btn" class="icon-btn" type="button" aria-label="Chat actions" aria-haspopup="menu">
+              <svg class="icon"><use href="#i-more"/></svg>
+            </button>
+            <div id="more-menu" class="menu" role="menu" hidden>
+              <button type="button" role="menuitem" data-menu="rename"><svg class="icon"><use href="#i-edit"/></svg>Rename</button>
+              <button type="button" role="menuitem" data-menu="export"><svg class="icon"><use href="#i-download"/></svg>Export as Markdown</button>
+              <button type="button" role="menuitem" data-menu="delete" class="danger"><svg class="icon"><use href="#i-trash"/></svg>Delete chat</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="scroller" class="scroller">
+        <section id="welcome" class="welcome">
+          <div class="welcome-inner">
+            <div class="hero-badge"><span class="status-dot"></span>Local model</div>
+            <h2>What should we<br class="wide-only" /> <em>think about?</em></h2>
+            <p class="lede">Graile generates replies locally.<br class="wide-only" /> Web tools can send search queries and fetch public pages.</p>
+            <div id="hero-slot" class="composer-slot">
+              <div id="composer" class="composer-block">
+                <div id="storage-warning" class="storage-warning" hidden>
+                  <p id="storage-warning-text" role="status">Browser storage could not save your chat changes. Export important chats before closing or reloading this tab.</p>
+                  <button type="button" id="export-unsaved">Export this chat</button>
+                </div>
+                <div id="doc-chips" class="doc-chips" hidden></div>
+                <form id="composer-form" class="composer" autocomplete="off">
+                  <textarea id="input" rows="1" placeholder="Ask Graile anything…" aria-label="Message" maxlength="8000"></textarea>
+                  <div class="composer-bar">
+                    <button type="button" id="attach-btn" class="chip icon-chip" title="Attach a document" aria-label="Attach a document">
+                      <svg class="icon"><use href="#i-paperclip"/></svg>
+                    </button>
+                    <button type="button" id="model-chip" class="chip" title="Switch model">
+                      <svg class="icon"><use href="#i-chip"/></svg>
+                      <span id="model-chip-label">Loading model…</span>
+                    </button>
+                    <button type="button" id="think-chip" class="chip toggle" aria-pressed="false" title="Deep think — slower, more deliberate">
+                      <svg class="icon"><use href="#i-brain"/></svg>
+                      <span>Think</span>
+                    </button>
+                    <button type="button" id="tools-chip" class="chip toggle" aria-pressed="false" title="Let Graile use tools">
+                      <svg class="icon"><use href="#i-wrench"/></svg>
+                      <span>Tools</span>
+                    </button>
+                    <button type="button" id="persona-chip" class="chip" title="Persona">
+                      <svg class="icon"><use href="#i-user"/></svg>
+                      <span id="persona-chip-label">Assistant</span>
+                    </button>
+                    <span class="chip static" title="Inference runs locally on this machine">
+                      <svg class="icon"><use href="#i-laptop"/></svg>
+                      This computer
+                    </span>
+                    <span class="bar-spacer"></span>
+                    <button type="button" id="stop-btn" class="send-btn stop" aria-label="Stop generating" hidden>
+                      <svg class="icon"><use href="#i-stop"/></svg>
+                    </button>
+                    <button type="submit" id="send-btn" class="send-btn" aria-label="Send message" disabled>
+                      <svg class="icon"><use href="#i-arrow-up"/></svg>
+                    </button>
+                  </div>
+                </form>
+                <input id="file-input" type="file" hidden multiple accept=".txt,.md,.markdown,.rst,.pdf,.py,.js,.mjs,.ts,.tsx,.jsx,.json,.yaml,.yml,.toml,.csv,.tsv,.sql,.html,.htm,.xml,.css,.sh,.java,.c,.h,.cpp,.go,.rs,.rb,.php" />
+                <div class="composer-meta">
+                  <span id="composer-hint">Enter to send · Shift + Enter for a new line</span>
+                  <button type="button" id="web-notice" class="web-notice" title="Open web settings">Web status loading…</button>
+                  <span id="composer-stats"></span>
+                </div>
+              </div>
+            </div>
+            <div id="suggestions" class="suggestions">
+              <button type="button" class="suggestion" data-prompt="Explain how a transformer model works, as if I were a curious teenager.">
+                <span>Explain how a transformer works</span>
+                <svg class="icon"><use href="#i-arrow-right"/></svg>
+              </button>
+              <button type="button" class="suggestion" data-prompt="Write a short Python function that finds the longest palindromic substring, and explain the approach.">
+                <span>Write a Python function</span>
+                <svg class="icon"><use href="#i-arrow-right"/></svg>
+              </button>
+              <button type="button" class="suggestion" data-prompt="I have 30 minutes to learn something new. Suggest three surprising ideas and explain one of them.">
+                <span>Surprise me with an idea</span>
+                <svg class="icon"><use href="#i-arrow-right"/></svg>
+              </button>
+            </div>
+            <p class="hero-foot">Graile can be wrong — check anything important.</p>
+          </div>
+        </section>
+
+        <div id="messages" class="messages" aria-live="polite"></div>
+      </div>
+
+      <div id="composer-wrap" class="composer-wrap">
+        <div id="composer-slot" class="composer-slot"></div>
+      </div>
+    </main>
+  </div>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <header class="modal-head">
+        <h2 id="modal-title">Settings</h2>
+        <button id="modal-close" class="icon-btn" type="button" aria-label="Close settings">
+          <svg class="icon"><use href="#i-x"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <section class="setting">
+          <h3>Model</h3>
+          <div id="model-info" class="model-info"></div>
+          <button id="manage-models" class="ghost-btn" type="button">
+            <svg class="icon"><use href="#i-download"/></svg>
+            Manage models
+          </button>
+        </section>
+
+        <section class="setting">
+          <h3>Appearance</h3>
+          <div class="segmented" id="theme-choice" role="group" aria-label="Theme">
+            <button type="button" data-theme-choice="system">System</button>
+            <button type="button" data-theme-choice="light">Light</button>
+            <button type="button" data-theme-choice="dark">Dark</button>
+          </div>
+        </section>
+
+        <section class="setting">
+          <h3>Persona</h3>
+          <div id="presets" class="presets"></div>
+          <label class="field-label" for="system-prompt">System prompt</label>
+          <textarea id="system-prompt" rows="4" spellcheck="false"></textarea>
+        </section>
+
+        <section class="setting">
+          <h3>Generation</h3>
+          <div class="slider-row">
+            <label class="field-label" for="temperature">Temperature</label>
+            <output id="temperature-value" class="field-value">0.70</output>
+          </div>
+          <input id="temperature" type="range" min="0" max="1.5" step="0.05" />
+          <p class="field-hint">Lower is focused and repeatable. Higher is more creative.</p>
+
+          <div class="slider-row">
+            <label class="field-label" for="top-p">Top-p</label>
+            <output id="top-p-value" class="field-value">0.95</output>
+          </div>
+          <input id="top-p" type="range" min="0.5" max="1" step="0.01" />
+          <p class="field-hint">Limits sampling to the most likely tokens.</p>
+
+          <div class="slider-row">
+            <label class="field-label" for="top-k">Top-k</label>
+            <output id="top-k-value" class="field-value">40</output>
+          </div>
+          <input id="top-k" type="range" min="0" max="120" step="1" />
+          <p class="field-hint">Keep only the k most likely tokens at each step. 0 disables the cut.</p>
+
+          <div class="slider-row">
+            <label class="field-label" for="min-p">Min-p</label>
+            <output id="min-p-value" class="field-value">0.05</output>
+          </div>
+          <input id="min-p" type="range" min="0" max="0.5" step="0.01" />
+          <p class="field-hint">Drop tokens far below the most likely one. Higher is more focused.</p>
+
+          <div class="slider-row">
+            <label class="field-label" for="max-tokens">Max reply length</label>
+            <output id="max-tokens-value" class="field-value">512</output>
+          </div>
+          <input id="max-tokens" type="range" min="64" max="4096" step="32" />
+          <p class="field-hint">Tokens, not words — about 1.3 tokens per English word.</p>
+        </section>
+
+        <section class="setting">
+          <h3>Capabilities</h3>
+          <label class="toggle-row">
+            <span><strong>Deep think</strong><small>Let hybrid models reason before answering. Much slower on CPU.</small></span>
+            <input id="thinking-default" type="checkbox" class="switch" />
+          </label>
+          <label class="toggle-row">
+            <span><strong>Tools</strong><small>Calculate, read the time and fetch public pages. The model chooses when to use them.</small></span>
+            <input id="tools-default" type="checkbox" class="switch" />
+          </label>
+          <label class="toggle-row">
+            <span><strong>Web search</strong><small>With Tools on, Graile can send search queries to DuckDuckGo (or Wikipedia as a fallback) and request selected public documentation pages. Web stays off in chats that use documents. Start a new chat to search online.</small></span>
+            <input id="web-default" type="checkbox" class="switch" />
+          </label>
+        </section>
+
+        <section class="setting">
+          <h3>Documents</h3>
+          <div id="document-list" class="document-list"><p class="field-hint">No documents yet. Attach a file from the composer.</p></div>
+        </section>
+
+        <p class="modal-note">The selected model generates replies locally. Verify important facts, maths and code before relying on them.</p>
+      </div>
+    </div>
+  </div>
+
+  <div id="model-dialog" class="modal" hidden>
+    <div class="modal-card model-card" role="dialog" aria-modal="true" aria-labelledby="model-title">
+      <header class="modal-head">
+        <h2 id="model-title">Models</h2>
+        <button id="model-close" class="icon-btn" type="button" aria-label="Close models">
+          <svg class="icon"><use href="#i-x"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <p class="field-hint">Models run on this computer. Downloads go to <code>.tools/models</code> and are reused across restarts.</p>
+        <div id="model-list" class="model-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
