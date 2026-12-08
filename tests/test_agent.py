@@ -332,3 +332,132 @@ def test_numeric_followups_use_the_offline_helpers_without_sampled_answers():
     events = run_agent(ModelMustNotGuess(), turns, GenParams())
     assert events[-2] == ("delta", {"text": "16:25, Q42"})
     assert events[-1][0] == "done"
+
+
+@pytest.mark.parametrize("prompt", [
+    "Return JSON only with keys name and hours.",
+    "Return only JSON with keys name and hours.",
+])
+def test_explicit_json_only_uses_answer_mode_not_native_tool_calls(prompt):
+    class Engine:
+        async def stream_chat(self, messages, params, cancel=None, tools=None):
+            assert tools is None, "Tool-call syntax should not compete with requested JSON."
+            yield "delta", {"text": '```json\n{"name":"Amina","hours":13}\n```'}
+            yield "done", {"finish_reason": "stop"}
+
+    events = run_agent(Engine(), [{"role": "user", "content": prompt}], GenParams())
+    assert events[0] == ("delta", {"text": '{"name":"Amina","hours":13}'})
+    assert [kind for kind, _ in events] == ["delta", "done"]
+
+
+def test_ordinary_json_question_keeps_tools_and_original_output():
+    class Engine:
+        async def stream_chat(self, messages, params, cancel=None, tools=None):
+            assert tools is not None
+            yield "delta", {"text": 'Example: `{"hours":13}`'}
+            yield "done", {"finish_reason": "stop"}
+
+    events = run_agent(Engine(), [{"role": "user", "content": "Give one example of JSON."}], GenParams())
+    assert events[0][1]["text"] == 'Example: `{"hours":13}`'
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("A train departs at 23:48 and takes 1 hour and 37 minutes. What time does it arrive on a 24-hour clock? Answer with HH:MM only.", "01:25"),
+    ("The exhibit starts at 08:07 and lasts 95 minutes. What time does it end? Reply in HH:MM only.", "09:42"),
+    ("Add 25 hours to 23:00. Reply HH:MM only.", "00:00"),
+    ("Add 0 minutes to 06:01. Answer HH:MM only.", "06:01"),
+    ("Add 5 minutes to 23:55. Reply with HH:MM only.", "00:00"),
+    ("Add 5 minutes to 24:00. Reply HH:MM only.", None),
+    ("Add 1 hour to 07:60. Reply HH:MM only.", None),
+    ("Add 1.5 hours to 07:30. Reply HH:MM only.", None),
+    ("Add 2 hours to 23:55 UTC. Reply HH:MM only.", None),
+    ("Add 5 minutes to 23:55. Reply as YYYY-MM-DD HH:MM.", None),
+    ("A train departs at 23:48 and takes 1 hour. What time does it leave? Answer HH:MM only.", None),
+    ("A lecture starts at 23:48 and lasts 1 hour. What time does it begin? Answer HH:MM only.", None),
+])
+def test_elapsed_clock_handles_wraparound_only_with_explicit_clock_inputs(prompt, expected):
+    from server.structured import elapsed_clock_answer
+
+    assert elapsed_clock_answer(prompt) == expected
+
+
+def test_elapsed_clock_stream_answers_without_model_or_tools():
+    class ModelMustNotGuess:
+        async def stream_chat(self, *args, **kwargs):
+            raise AssertionError("An exact local calculation should not call the model")
+            yield
+
+    prompt = "Add 47 minutes to 23:29. Reply in HH:MM only."
+    result = run_agent(ModelMustNotGuess(), [{"role": "user", "content": prompt}], GenParams())
+    assert [kind for kind, _ in result] == ["delta", "done"]
+    assert result[0][1]["text"] == "00:16"
+    assert result[1][1]["completion_tokens"] == 0
+
+
+@pytest.mark.parametrize(("facts", "outcome", "places", "expected"), [
+    ("In group A, 16 of 20 passed. In group B, 10 of 50 passed.", "passed", "two", "37.14"),
+    ("In group blue, 8 of 10 responded. In group red, 22 of 50 responded. In group green, 1 of 20 responded.", "responded", "3", "38.750"),
+    ("In group north, 0 of 10 voted yes. In group south, 1 of 22 voted yes.", "voted yes", "2", "3.13"),
+    ("In group A, 1 of 1 passed. In group B, 999999999 of 999999999 passed.", "passed", "0", "100"),
+    ("In group 1, 0 of 2 passed. In group 2, 0 of 4 passed.", "passed", "six", "0.000000"),
+    ("In group A, 3 of 2 passed. In group B, 1 of 4 passed.", "passed", "two", None),
+    ("In group A, 0 of 0 passed. In group B, 1 of 4 passed.", "passed", "two", None),
+    ("In group A, 1 of 2 passed. In group a, 2 of 4 passed.", "passed", "two", None),
+    ("In group A, 1 of 2 passed. In group B, 1 of 4 responded.", "passed", "two", None),
+    ("In group A, 1 of 2 passed. In group B, 1 of 4 passed.", "responded", "two", None),
+    ("In group A, 1 of 2 passed. Some people took it twice. In group B, 1 of 4 passed.", "passed", "two", None),
+    ("In group A, 1 of 2 passed.", "passed", "two", None),
+    ("In group A, 1 of 2 passed. In group B, 1 of 4 passed.", "passed", "9", None),
+])
+def test_combined_percent_uses_group_sizes_and_requested_precision(facts, outcome, places, expected):
+    from server.structured import combined_percent_answer
+
+    prompt = (f"{facts} What percentage of all people {outcome}? "
+              f"Round to {places} decimals. Reply with the number only.")
+    assert combined_percent_answer(prompt) == expected
+
+
+def test_combined_percent_answer_avoids_unneeded_model_calls():
+    class ModelMustNotGuess:
+        async def stream_chat(self, *args, **kwargs):
+            raise AssertionError("Exact combined rate must not be sampled")
+            yield
+
+    prompt = ("In group X, 2 of 8 passed. In group Y, 9 of 12 passed. "
+              "What percentage of all people passed? Round to one decimal place. Answer with the number only.")
+    result = run_agent(ModelMustNotGuess(), [{"role": "user", "content": prompt}], GenParams())
+    assert [kind for kind, _ in result] == ["delta", "done"]
+    assert result[0][1]["text"] == "55.0"
+    assert result[1][1]["completion_tokens"] == 0
+
+
+@pytest.mark.parametrize(("price", "terms", "instruction", "expected"), [
+    ("A bag costs 240 cedis.", "Apply a 15% discount, then add 7.5% tax to the discounted price.", "Reply with the total as a number, without a currency symbol.", "219.30"),
+    ("The lamp costs $19.99.", "Apply a 15% discount, then add 8.25% sales tax to the discounted price.", "Give the total as a number only.", "18.39"),
+    ("A book costs EUR 9.50.", "Apply a 0% discount, then apply 5% VAT to the discounted price.", "Answer with the total as a number only.", "9.98"),
+    ("A desk costs 59 pounds.", "Apply a 100% discount, then add 9.9% tax to the discounted price.", "Answer with the total as a number only.", "0.00"),
+    ("A drill costs 59 dollars.", "Apply a 101% discount, then add 9.9% tax to the discounted price.", "Answer with the total as a number only.", None),
+    ("A desk costs 59 pounds.", "Apply a 5% discount, then add 9.9% tax to the original price.", "Answer with the total as a number only.", None),
+    ("A desk costs 59 pounds.", "Apply a 5% discount, then add 9.9% tax to the discounted price.", "What is the total tax? Reply with the number only.", None),
+    ("A desk costs 59 pounds.", "Apply a 5% discount, then add 9.9% tax to the discounted price.", "Answer with the total as a number only. Add shipping of 7.", None),
+    ("A desk costs 59 units.", "Apply a 5% discount, then add 9.9% tax to the discounted price.", "Answer with the total as a number only.", None),
+    ("A desk costs 59 pounds.", "Apply a 5% discount, then add 9.9% tax to the discounted price.", "Answer with the total as a number, then explain.", None),
+])
+def test_discount_then_tax_uses_exact_decimals_and_only_the_stated_order(price, terms, instruction, expected):
+    from server.structured import discount_then_tax_answer
+
+    assert discount_then_tax_answer(f"{price} {terms} {instruction}") == expected
+
+
+def test_discount_then_tax_answers_without_raw_tool_syntax():
+    class ModelMustNotGuess:
+        async def stream_chat(self, *args, **kwargs):
+            raise AssertionError("Exact checkout arithmetic must not be sampled")
+            yield
+
+    prompt = ("The chair costs GH₵32.50. Apply a 20% discount, then add 10% tax to the discounted price. "
+              "Reply with the total as a number only.")
+    result = run_agent(ModelMustNotGuess(), [{"role": "user", "content": prompt}], GenParams())
+    assert [kind for kind, _ in result] == ["delta", "done"]
+    assert result[0][1]["text"] == "28.60"
+    assert result[1][1]["completion_tokens"] == 0

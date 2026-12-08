@@ -53,3 +53,69 @@ SQL or schedule meetings. The local model weights did not change. All 90
 backend and 23 frontend automated tests passed. Live web search and citation
 behavior were checked separately in earlier batches and are not part of the
 offline score.
+
+## Live public facts: 7 December 2026
+
+Five prompts were graded against primary publications. A pass required the
+correct figure and period plus an actual source card whose excerpt supports
+the answer. A bare citation marker did not count.
+
+| Prompt | Starting build | Candidate |
+| --- | --- | --- |
+| UK annual CPI, October 2026 | Fail | 3.6%, [October ONS bulletin](https://www.ons.gov.uk/economy/inflationandpriceindices/bulletins/consumerpriceinflation/october2026) |
+| Latest UK annual CPI | Fail | 3.6% in October 2026, same dated bulletin |
+| UK annual CPI, September 2026 | Fail | 3.5%, [September ONS bulletin](https://www.ons.gov.uk/economy/inflationandpriceindices/bulletins/consumerpriceinflation/september2026) |
+| Ghana real GDP, Q2 2026 | Fail | Still asks for a source |
+| Fed funds target range, 28 October 2026 | Fail | Still asks for clarification |
+| **Total** | **0/5** | **3/5** |
+
+A separate wording with a different period (August 2026, no citation request)
+returned 3.1% with the [August ONS bulletin](https://www.ons.gov.uk/economy/inflationandpriceindices/bulletins/consumerpriceinflation/august2026);
+it was not run on the baseline. The four final ONS replies took 1.65–2.47
+seconds on the test machine and generated no model tokens. The source parser
+does not reuse the model's guess and refuses to guess if the page or period
+cannot be verified. This measures one data lookup improvement, not live-news
+accuracy in general. No model weights changed.
+
+Reproduce via `python checks/live_public_facts.py` against the loopback server
+with Web enabled. The question about the latest release will naturally
+change when a new ONS bulletin is published. At this checkpoint, 94 Python
+and 23 JS tests passed.
+
+### Dated FOMC statements
+
+The same five-prompt retest improved from **3/5 to 4/5**. Graile now
+returns the published **3.75%–4.00%** target range for
+[October 28, 2026](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261028a.htm).
+The three ONS cases remained correct. The Q2 Ghana GDP case still asks for a
+source; the GSS production table checked via API ends at Q1 2026 even though
+the GSS Q2 highlights have been published.
+
+Two additional dated statements passed (candidate only):
+[July 29, 2026](https://www.federalreserve.gov/newsevents/pressreleases/monetary20260729a.htm)
+kept the range at 3.50%–3.75%, and
+[September 16, 2026](https://www.federalreserve.gov/newsevents/pressreleases/monetary20260916a.htm)
+raised it to 3.75%–4.00%. Graile verified the statement date and action, then
+converted fractional rates into decimals. It did not use reserve-interest
+rates or substitute a separate release when a specific date was unavailable.
+The three final dated Fed calls each took 3.19–3.29 seconds and generated
+no model tokens. All 97 Python and 23 JavaScript tests passed.
+
+### Ghana quarterly real GDP
+
+The original five-question live public-fact retest is now **5/5** (starting
+build **0/5**). The [Bank of Ghana November summary, Real Sector Indicators
+page](https://www.bog.gov.gh/wp-content/uploads/2026/11/Summary-of-Economic-and-Financial-Data-November-2026-1.pdf#page=4)
+gave 6.0% year-over-year real GDP growth for Q2 2026. The dated UK CPI and
+Fed controls still passed. An additional Q1 prompt returned 6.4% from the
+same official table; a separate Q3 prompt correctly said the report did
+not verify that quarter rather than borrowing another column. These two
+extra prompts were not run on the baseline.
+
+The answer checks the real year-on-year overall GDP row (including oil)
+and aligns it with the requested quarter-end month. It does not use
+quarter-on-quarter, annual-year, non-oil, or nominal figures. The route
+reads one allowlisted report and cannot infer a figure not in that report.
+The Ghana calls took 12.56–13.82 seconds in this run and generated no model
+tokens. All 100 Python and 23 JavaScript tests passed. This is a narrow retest
+on known question families, not a general measure of current-news accuracy.

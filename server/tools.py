@@ -8,10 +8,13 @@ import html
 import json
 import operator
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
+
+from .bog_data import ghana_real_gdp
 
 TOOL_SCHEMAS = [
     {
@@ -104,6 +107,12 @@ def calculate(expression: str) -> float:
 DOC_HOSTS = frozenset({"docs.python.org", "developer.mozilla.org", "docs.godotengine.org"})
 SEARCH_URL = "https://html.duckduckgo.com/html/"
 REFERENCE_URL = "https://en.wikipedia.org/w/rest.php/v1/search/page"
+FED_FOMC_PREFIX = "https://www.federalreserve.gov/newsevents/pressreleases/monetary"
+ONS_ORIGIN = "https://www.ons.gov.uk"
+_ONS_LOOKUP_TIMEOUT = 12.0
+ONS_CPI_PATH = "/economy/inflationandpriceindices/bulletins/consumerpriceinflation/"
+_MONTHS = ("january february march april may june july august september october november december").split()
+_ONS_RELEASE = r"(?P<month>" + "|".join(_MONTHS) + r")(?P<year>20[0-9]{2})"
 
 
 def _url_parts(url: str):
@@ -229,6 +238,162 @@ async def web_search(query: str) -> dict:
         return {"error": "Online search is unavailable right now. No sources were verified."}
 
 
+_ONS_CANONICAL = re.compile(
+    r'<link\b[^>]*\brel=["\']canonical["\'][^>]*\bhref=["\']([^"\']+)["\']',
+    re.I | re.ASCII,
+)
+_ONS_HEADLINE_CPI = re.compile(
+    r"\bThe Consumer Prices Index \(CPI\) (rose by|fell by|was) "
+    r"([0-9]{1,3}(?:\.[0-9]{1,3})?)% in the 12 months to "
+    r"([A-Za-z]+) (20[0-9]{2})(?=[.,; ]|$)",
+    re.I | re.ASCII,
+)
+
+
+_ONS_CORE_CPI = re.compile(
+    r"\bCore CPI \(CPI excluding energy, food, alcohol,? and tobacco\) (rose by|fell by|was) "
+    r"([0-9]{1,3}(?:\.[0-9]{1,3})?)% in the 12 months to "
+    r"([A-Za-z]+) (20[0-9]{2})(?=[.,; ]|$)",
+    re.I | re.ASCII,
+)
+
+
+def _release_html(body: str) -> str:
+    return re.sub(r"(?is)<!--.*?-->|<(script|style|nav|header)\b.*?</\1>", " ", body)
+
+
+def _ons_cpi_release(body: str, leaf: str, metric: str = "headline") -> dict:
+    """Return a dated, cited figure only if the bulletin identifies a single rate."""
+    pattern = {"headline": _ONS_HEADLINE_CPI, "core": _ONS_CORE_CPI}.get(metric)
+    if pattern is None:
+        return {"error": "The requested ONS inflation measure is not supported."}
+    label = "core CPI" if metric == "core" else "CPI"
+    failed = {"error": f"I couldn’t verify the UK annual {label} rate from the official ONS bulletin."}
+    clean = _release_html(body)
+    canonical = _ONS_CANONICAL.search(clean)
+    if canonical is None:
+        return failed
+    path = canonical[1].removeprefix(ONS_ORIGIN)
+    if not path.startswith(ONS_CPI_PATH):
+        return failed
+    dated_leaf = path.removeprefix(ONS_CPI_PATH)
+    period = re.fullmatch(_ONS_RELEASE, dated_leaf)
+    if period is None or (leaf != "latest" and leaf != dated_leaf):
+        return failed
+    month, year = period["month"].title(), period["year"]
+    exact = {
+        ("-" if match[1].casefold() == "fell by" else "") + match[2]: match[0]
+        for match in pattern.finditer(_plain(clean))
+        if match[3].casefold() == month.casefold() and match[4] == year
+    }
+    if len(exact) != 1:
+        return failed
+    percent, clause = next(iter(exact.items()))
+    return {
+        "provider": "Office for National Statistics",
+        "answer": f"UK annual {label} inflation was {percent}% in {month} {year}. [W1]",
+        "results": [{
+            "title": f"ONS consumer price inflation bulletin: {month} {year}",
+            "url": ONS_ORIGIN + path, "snippet": clause + ".",
+        }],
+    }
+
+
+async def ons_uk_cpi(leaf: str, metric: str = "headline") -> dict:
+    if metric not in {"headline", "core"}:
+        return {"error": "The requested ONS inflation measure is not supported."}
+    if leaf != "latest" and not re.fullmatch(_ONS_RELEASE, leaf):
+        return {"error": "The requested ONS release period is not supported."}
+    url = ONS_ORIGIN + ONS_CPI_PATH + leaf
+    try:
+        async with asyncio.timeout(_ONS_LOOKUP_TIMEOUT):
+            try:
+                body = await _read(url)
+            except (httpx.TimeoutException, TimeoutError):
+                # Retry only this fixed public GET; both attempts share a deadline.
+                body = await _read(url)
+    except (httpx.HTTPError, ValueError, TimeoutError):
+        return {"error": "I couldn’t read the official ONS bulletin to verify that figure."}
+    return _ons_cpi_release(body, leaf, metric)
+
+
+_FED_RELEASE_DATE = re.compile(
+    r'<p\s+class=["\']article__time["\'][^>]*>([^<]*)</p>', re.I | re.ASCII,
+)
+_FED_BOUND = r"[0-9]{1,2}(?:\.[0-9]{1,3}|[- ][1-7]/[248]|[¼½¾])?"
+_FED_STEP = r"(?:[1-7]/[248]|" + _FED_BOUND + r")"
+_FED_DECISION = re.compile(
+    r"\bthe Committee decided to (?P<action>maintain|raise|lower) the target range for the federal funds rate "
+    r"(?:by " + _FED_STEP + r" percentage points? to |at |to )"
+    r"(?P<low>" + _FED_BOUND + r")(?:%| percent)?(?: to | *[–—] *)"
+    r"(?P<high>" + _FED_BOUND + r") ?(?:percent\b|%)", re.I | re.ASCII,
+)
+
+
+def _fed_rate_bound(value: str) -> Decimal:
+    if value[-1] in "¼½¾":
+        return Decimal(value[:-1]) + {"¼": Decimal(".25"), "½": Decimal(".5"), "¾": Decimal(".75")}[value[-1]]
+    if "/" in value:
+        whole, numerator, denominator = map(int, re.split(r"[- /]", value))
+        if numerator >= denominator:
+            raise ValueError("invalid mixed fraction")
+        return Decimal(whole) + Decimal(numerator) / Decimal(denominator)
+    return Decimal(value)
+
+
+def _fed_cited_range(body: str, day: date, url: str) -> dict:
+    clean = _release_html(body)
+    page_date = _FED_RELEASE_DATE.search(clean)
+    failed = {"error": "The dated FOMC release did not verify its target range."}
+    expected = f"{_MONTHS[day.month - 1].title()} {day.day}, {day.year}"
+    if not page_date or _plain(page_date[1]) != expected:
+        return failed
+    plain = _plain(clean)
+    if "Federal Reserve issues FOMC statement" not in plain:
+        return failed
+    try:
+        decisions = {
+            (match["action"].casefold(), _fed_rate_bound(match["low"]), _fed_rate_bound(match["high"]))
+            for match in _FED_DECISION.finditer(plain)
+        }
+    except ValueError:
+        return failed
+    if len(decisions) != 1:
+        return failed
+    action, low, high = decisions.pop()
+    if not 0 <= low < high <= 25:
+        return failed
+
+    def percentage(n: Decimal) -> str:
+        return f"{n:.2f}%" if n == round(n, 2) else f"{n:.3f}%"
+
+    bounds = f"{percentage(low)}–{percentage(high)}"
+    verb = {"maintain": "kept", "raise": "raised", "lower": "lowered"}[action]
+    preposition = "at" if action == "maintain" else "to"
+    sentence = f"On {expected}, the Fed {verb} its federal funds target range {preposition} {bounds}."
+    return {
+        "provider": "Federal Reserve",
+        "answer": sentence + " [W1]",
+        "results": [{
+            "title": f"FOMC statement: {expected}",
+            "url": url,
+            "snippet": f"Normalized from the official statement: {sentence}",
+        }],
+    }
+
+
+async def fed_target_range(period: str) -> dict:
+    if not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", period):
+        return {"error": "The Fed meeting date must be in YYYY-MM-DD format."}
+    try:
+        day = date.fromisoformat(period)
+        url = FED_FOMC_PREFIX + f"{day:%Y%m%d}a.htm"
+        body = await _read(url)
+    except (httpx.HTTPError, ValueError, TimeoutError):
+        return {"error": "I couldn’t verify an official FOMC release for that date."}
+    return _fed_cited_range(body, day, url)
+
+
 _PLAIN_NUMBER = r"[+-]?(?:[0-9]{1,12}(?:\.[0-9]{1,8})?|\.[0-9]{1,8})"
 _NUMBER_ONLY = r"(?P<number_only>[?.] +(?:reply|answer) with (?:the )?number only[.!]?)"
 _PERCENT_OF = re.compile(
@@ -315,6 +480,33 @@ def uncertainty_query(text: str) -> str | None:
     return topic
 
 
+_WEB_FOLLOWUP = re.compile(
+    r"^(?:(?:can|could|would) you )?(?:please )?(?:"
+    r"(?:check|verify|look up|research) (?:that|it|this) (?:online|on the web)"
+    r"|look (?:that|it|this) up(?: online| on the web)?"
+    r"|(?:search|search online|search the web) for (?:that|it|this))[?.!]*$",
+    re.I | re.ASCII,
+)
+_UNCLEAR_TOPIC = re.compile(r"\b(?:and|or|this|that|these|those|it|them)\b", re.I)
+
+
+def is_web_followup(text: str) -> bool:
+    return bool(_WEB_FOLLOWUP.fullmatch(" ".join(text.split())))
+
+
+def web_followup_route(prior_question: str) -> dict | None:
+    """Resolve a named public topic without copying a chat turn to a provider."""
+    direct = route_tool(prior_question, allow_web=True)
+    if direct and (direct.get("bounded_public_fact")
+                   or direct["name"] in {"ons_uk_cpi", "fed_target_range", "ghana_real_gdp"}):
+        return direct
+    topic = uncertainty_query(prior_question)
+    if topic and not _UNCLEAR_TOPIC.search(topic):
+        return {"name": "web_search", "arguments": json.dumps({"query": topic}),
+                "bounded_public_fact": True}
+    return None
+
+
 _PUBLIC_CENTRAL_BANKS = {
     "bank of ghana": "Bank of Ghana",
     "bank of england": "Bank of England",
@@ -338,6 +530,95 @@ _PUBLIC_GH_INFLATION = re.compile(
     + r"|the (?:current|latest) " + _INFLATION_RATE + r" in Ghana)"
     + _AS_OF_DATE + r"\??$", re.I | re.ASCII,
 )
+_OFFICIAL_RELEASE_END = r"(?:\?(?: (?:Name the month and cite|Cite) the official release[.!]?)?)?$"
+_PUBLIC_UK_CPI_DATED = re.compile(
+    r"^what was (?:the )?(?:UK(?:'s)? annual CPI inflation(?: rate)?|"
+    r"annual CPI inflation(?: rate)? in the UK) in (?P<month>"
+    + "|".join(_MONTHS) + r") (?P<year>20[0-9]{2})" + _OFFICIAL_RELEASE_END, re.I | re.ASCII,
+)
+_PUBLIC_UK_CPI_LATEST = re.compile(
+    r"^(?:what is|what's) (?:the )?(?:UK(?:'s)? (?:current|latest) annual CPI inflation(?: rate)?|"
+    r"(?:current|latest) annual CPI inflation(?: rate)? in the UK)"
+    + _OFFICIAL_RELEASE_END, re.I | re.ASCII,
+)
+
+
+def _ons_route(text: str) -> str | None:
+    if len(text) > 160 or "\n" in text or "\r" in text:
+        return None
+    normalized = " ".join(text.replace("’", "'").split())
+    if dated := _PUBLIC_UK_CPI_DATED.fullmatch(normalized):
+        return dated["month"].casefold() + dated["year"]
+    return "latest" if _PUBLIC_UK_CPI_LATEST.fullmatch(normalized) else None
+
+
+_CORE_CPI_END = r"[?.!]?(?: Cite (?:ONS|the official release)(?:, not headline CPI)?[.!]?)?"
+_PUBLIC_UK_CORE_CPI_DATED = re.compile(
+    r"^(?:what was|search online for) (?:the )?(?:UK(?:'s)? annual core CPI inflation(?: rate)?|"
+    r"annual core CPI inflation(?: rate)? in the UK) (?:in|for) (?P<month>"
+    + "|".join(_MONTHS) + r") (?P<year>20[0-9]{2})" + _CORE_CPI_END + "$",
+    re.I | re.ASCII,
+)
+_PUBLIC_UK_CORE_CPI_LATEST = re.compile(
+    r"^(?:what is|what's|search online for) (?:the )?UK(?:'s)? (?:current|latest) "
+    r"annual core CPI inflation(?: rate)?" + _CORE_CPI_END + "$", re.I | re.ASCII,
+)
+
+
+def _ons_core_route(text: str) -> str | None:
+    if len(text) > 160 or "\n" in text or "\r" in text:
+        return None
+    normalized = " ".join(text.replace("’", "'").split())
+    if date := _PUBLIC_UK_CORE_CPI_DATED.fullmatch(normalized):
+        return date["month"].casefold() + date["year"]
+    return "latest" if _PUBLIC_UK_CORE_CPI_LATEST.fullmatch(normalized) else None
+
+
+_FED_DATE_WORDS = r"(?P<month>" + "|".join(_MONTHS) + r") (?P<day>[0-9]{1,2}),? (?P<year>20[0-9]{2})"
+_PUBLIC_FED_DATED = re.compile(
+    r"^what federal funds(?: rate)? target range did the Fed (?:maintain|set|announce) at its "
+    + _FED_DATE_WORDS + r" meeting" + _OFFICIAL_RELEASE_END, re.I | re.ASCII,
+)
+_PUBLIC_FED_ON = re.compile(
+    r"^what was the (?:Fed's )?federal funds(?: rate)? target range (?:on|after) "
+    + _FED_DATE_WORDS + _OFFICIAL_RELEASE_END, re.I | re.ASCII,
+)
+
+
+def _fed_route(text: str) -> str | None:
+    if len(text) > 160 or "\n" in text or "\r" in text:
+        return None
+    normalized = " ".join(text.replace("’", "'").split())
+    match = _PUBLIC_FED_DATED.fullmatch(normalized) or _PUBLIC_FED_ON.fullmatch(normalized)
+    if match is None:
+        return None
+    try:
+        return date(int(match["year"]), _MONTHS.index(match["month"].casefold()) + 1, int(match["day"])).isoformat()
+    except ValueError:
+        return None
+
+
+_GDP_YOY = r"year(?:[- ]on[- ]|[- ]over[- ])year"
+_GH_GDP_QUESTION = (
+    r"(?:how fast did Ghana's real GDP grow " + _GDP_YOY
+    + r"|what was Ghana's real GDP growth " + _GDP_YOY + r") in "
+)
+_PUBLIC_GH_GDP = re.compile(
+    r"^" + _GH_GDP_QUESTION + r"(?:Q(?P<q>[1-4]) (?P<year>20[0-9]{2})|the latest published quarter)"
+    + _OFFICIAL_RELEASE_END, re.I | re.ASCII,
+)
+
+
+def _ghana_gdp_route(text: str) -> str | None:
+    if len(text) > 160 or "\n" in text or "\r" in text:
+        return None
+    normalized = " ".join(text.replace("’", "'").split())
+    match = _PUBLIC_GH_GDP.fullmatch(normalized)
+    if not match:
+        return None
+    return f"{match['year']}Q{match['q']}" if match["year"] else "latest"
+
+
 _PUBLIC_COMPETITIONS = {
     "fifa men's world cup": "FIFA Men's World Cup",
     "fifa women's world cup": "FIFA Women's World Cup",
@@ -432,6 +713,8 @@ def _expression_from(text: str) -> str | None:
 def route_tool(text: str, allow_web: bool = False, *, after_disambiguation: bool = False) -> dict | None:
     """Pick a tool for explicit requests and narrowly recognized public facts."""
     lowered = text.lower()
+    if allow_web and (period := _ons_core_route(text)):
+        return {"name": "ons_uk_cpi", "arguments": json.dumps({"period": period, "metric": "core"})}
     explicit_search = _SEARCH.fullmatch(text)
     if explicit_search and allow_web:
         query = explicit_search.group(1).strip()
@@ -441,6 +724,12 @@ def route_tool(text: str, allow_web: bool = False, *, after_disambiguation: bool
     explicit_page = _OPEN_PAGE.fullmatch(text)
     if explicit_page and allow_web:
         return {"name": "fetch_url", "arguments": json.dumps({"url": explicit_page.group(1)})}
+    if allow_web and (period := _ons_route(text)):
+        return {"name": "ons_uk_cpi", "arguments": json.dumps({"period": period})}
+    if allow_web and (period := _fed_route(text)):
+        return {"name": "fed_target_range", "arguments": json.dumps({"period": period})}
+    if allow_web and (period := _ghana_gdp_route(text)):
+        return {"name": "ghana_real_gdp", "arguments": json.dumps({"period": period})}
     if allow_web and (query := current_public_query(text)):
         return {"name": "web_search", "arguments": json.dumps({"query": query}), "bounded_public_fact": True}
     if allow_web and after_disambiguation:
@@ -492,7 +781,7 @@ async def execute_tool(name: str, arguments, allow_web: bool = False) -> dict:
             return {"error": "tool arguments were not valid JSON"}
     if not isinstance(arguments, dict):
         return {"error": "tool arguments must be an object"}
-    if name in {"fetch_url", "web_search"} and not allow_web:
+    if name in {"fetch_url", "web_search", "ons_uk_cpi", "fed_target_range", "ghana_real_gdp"} and not allow_web:
         return {"error": "Online tools are disabled."}
     try:
         if name == "calculate":
@@ -503,6 +792,12 @@ async def execute_tool(name: str, arguments, allow_web: bool = False) -> dict:
             return await fetch_url(str(arguments.get("url", "")))
         if name == "web_search":
             return await web_search(str(arguments.get("query", "")))
+        if name == "ons_uk_cpi":
+            return await ons_uk_cpi(str(arguments.get("period", "")), str(arguments.get("metric", "headline")))
+        if name == "fed_target_range":
+            return await fed_target_range(str(arguments.get("period", "")))
+        if name == "ghana_real_gdp":
+            return await ghana_real_gdp(str(arguments.get("period", "")), _read)
     except Exception as exc:
         return {"error": str(exc) if isinstance(exc, ValueError) else "The tool could not complete the request."}
     return {"error": f"unknown tool: {name}"}

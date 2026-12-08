@@ -1,7 +1,7 @@
 """Bounded offline helpers for questions with explicit, checkable inputs."""
 
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 import re
 
 
@@ -60,6 +60,110 @@ _SHIFT = re.compile(
 _CLOCK = re.compile(r"(?<![\w:])(?P<clock>(?:[01]\d|2[0-3]):[0-5]\d)(?![\w:])", re.ASCII)
 _DATE = re.compile(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", re.ASCII)
 _CODE = re.compile(r"\b(?:room )?code(?: +is +|: *)([a-z0-9][a-z0-9_-]{0,15})\b", re.I | re.ASCII)
+
+
+_CLOCK_INPUT = r"(?P<start>(?:[01][0-9]|2[0-3]):[0-5][0-9])"
+_ELAPSED = (r"(?:(?P<hours>[0-9]{1,4}) hours?(?: and (?P<extra_minutes>[0-9]{1,4}) minutes?)?"
+            r"|(?P<minutes>[0-9]{1,4}) minutes?)")
+_CLOCK_FORMAT = r"(?:reply|answer)(?: with| as| in)? HH:MM only\.?"
+_ELAPSED_CLOCK_PROMPTS = tuple(re.compile(pattern, re.I | re.ASCII) for pattern in (
+    rf"add {_ELAPSED} to {_CLOCK_INPUT}\. {_CLOCK_FORMAT}",
+    rf"(?:a|an|the) [a-z]+(?: [a-z]+){{0,5}} departs at {_CLOCK_INPUT} and takes {_ELAPSED}\. "
+    rf"what time does it arrive(?: on a 24-hour clock)?\? {_CLOCK_FORMAT}",
+    rf"(?:a|an|the) [a-z]+(?: [a-z]+){{0,5}} starts at {_CLOCK_INPUT} and lasts {_ELAPSED}\. "
+    rf"what time does it end(?: on a 24-hour clock)?\? {_CLOCK_FORMAT}",
+))
+
+
+def elapsed_clock_answer(prompt: str) -> str | None:
+    """Compute an undated 24-hour clock time, with no timezone or scheduling."""
+    if len(prompt) > 240:
+        return None
+    question = " ".join(prompt.split())
+    for pattern in _ELAPSED_CLOCK_PROMPTS:
+        if match := pattern.fullmatch(question):
+            hour, minute = map(int, match["start"].split(":"))
+            elapsed = 60 * int(match["hours"] or 0) + int(match["extra_minutes"] or match["minutes"] or 0)
+            end_hour, end_minute = divmod((60 * hour + minute + elapsed) % (24 * 60), 60)
+            return f"{end_hour:02d}:{end_minute:02d}"
+    return None
+
+
+_RATE_OUTCOME = r"(?P<outcome>passed|responded|voted yes)"
+_GROUP_RATE = re.compile(
+    rf"in group (?P<label>[a-z0-9][a-z0-9_-]{{0,15}}), "
+    rf"(?P<hits>[0-9]{{1,9}}) of (?P<size>[0-9]{{1,9}}) {_RATE_OUTCOME}",
+    re.I | re.ASCII,
+)
+_PRECISIONS = ("zero", "one", "two", "three", "four", "five", "six")
+_RATE_QUESTION = re.compile(
+    rf"what percentage of (?:all people|people across all groups) {_RATE_OUTCOME}\? "
+    rf"round to (?P<places>[0-6]|{'|'.join(_PRECISIONS)}) decimals?(?: places?)?\. "
+    r"(?:reply|answer) with the number only\.?",
+    re.I | re.ASCII,
+)
+
+
+def combined_percent_answer(prompt: str) -> str | None:
+    """Pool counts from distinctly labeled groups with the same outcome."""
+    if len(prompt) > 520:
+        return None
+    parts = re.split(r"\. (?=what percentage )", " ".join(prompt.split()), maxsplit=1, flags=re.I | re.ASCII)
+    if len(parts) != 2 or not (request := _RATE_QUESTION.fullmatch(parts[1])):
+        return None
+    facts = parts[0].split(". ", maxsplit=8)
+    if not 2 <= len(facts) <= 8:
+        return None
+    labels = set()
+    hits = size = 0
+    for fact in facts:
+        match = _GROUP_RATE.fullmatch(fact)
+        if not match or match["outcome"].lower() != request["outcome"].lower():
+            return None
+        label = match["label"].lower()
+        group_hits, group_size = int(match["hits"]), int(match["size"])
+        if label in labels or group_size <= 0 or group_hits > group_size:
+            return None
+        labels.add(label)
+        hits += group_hits
+        size += group_size
+
+    digits = request["places"].lower()
+    places = int(digits) if digits.isascii() and digits.isdigit() else _PRECISIONS.index(digits)
+    scale = 10 ** places
+    units, remainder = divmod(100 * hits * scale, size)
+    # Round half up from an exact ratio; floats can move a tie across the boundary.
+    whole, fraction = divmod(units + (2 * remainder >= size), scale)
+    return f"{whole}.{fraction:0{places}d}" if places else str(whole)
+
+
+_PRICE = r"(?P<price>[0-9]{1,7}(?:\.[0-9]{1,2})?)"
+_RATE = r"[0-9]{1,3}(?:\.[0-9]{1,4})?"
+_DISCOUNT_TAX = re.compile(
+    rf"(?:a|an|the) [a-z]+(?: [a-z]+){{0,4}} costs "
+    rf"(?:(?P<currency_symbol>GH₵|\$|£|€|(?:GHS|USD|GBP|EUR) )?{_PRICE}"
+    r"(?: (?P<currency_name>cedis?|dollars?|pounds?|euros?))?)\. "
+    rf"apply (?:a |an )?(?P<discount>{_RATE})% discount, then (?:add|apply) "
+    rf"(?P<tax>{_RATE})% (?:sales tax|tax|VAT) to the discounted price\. "
+    r"(?:reply with|answer with|give) the total as a number(?: only|, without a currency symbol)\.?",
+    re.I | re.ASCII,
+)
+
+
+def discount_then_tax_answer(prompt: str) -> str | None:
+    """Calculate a stated checkout total; round once at the end to cents."""
+    if len(prompt) > 260:
+        return None
+    match = _DISCOUNT_TAX.fullmatch(" ".join(prompt.split()))
+    if not match or bool(match["currency_symbol"]) == bool(match["currency_name"]):
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 40
+        price, discount, tax = (Decimal(match[k]) for k in ("price", "discount", "tax"))
+        if discount > 100:
+            return None
+        total = price * (1 - discount / 100) * (1 + tax / 100)
+        return str(total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def meeting_time_answer(messages: list[dict]) -> str | None:

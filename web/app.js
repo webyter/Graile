@@ -1,7 +1,9 @@
+import { readSSE } from "./chat-stream.js";
 import { citationWarnings } from "./citation-check.js";
 import { conversationMarkdown } from "./chat-export.js";
 import { renderMarkdown, webReferences } from "./markdown.js";
 import { chatResponseError } from "./chat-errors.js";
+import { chatRequestHistory, hasLimitedChatHistory, recoverInterruptedReplies } from "./chat-history.js";
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const uid = () =>
@@ -98,6 +100,7 @@ const el = {
   sendBtn: $("#send-btn"),
   stopBtn: $("#stop-btn"),
   hint: $("#composer-hint"),
+  contextNotice: $("#context-notice"),
   storageWarning: $("#storage-warning"),
   storageWarningText: $("#storage-warning-text"),
   exportUnsaved: $("#export-unsaved"),
@@ -161,6 +164,11 @@ let models = [];
 let modelPollTimer = null;
 let documents = [];
 const documentDeletes = new Set();
+const pendingUploads = new Set();
+const MAX_UPLOAD_BATCH = 5;
+// Fallbacks for older servers or an unavailable /api/config.
+let maxChatDocuments = 20;
+let maxChatMessages = 200;
 
 /* ── persistence ─────────────────────────────────────────── */
 function loadState() {
@@ -194,7 +202,11 @@ function loadState() {
     if (Array.isArray(stored)) {
       conversations = stored
         .filter((c) => c && Array.isArray(c.messages))
-        .map((c) => ({ ...c, documents: Array.isArray(c.documents) ? c.documents : [] }));
+        .map((c) => ({
+          ...c,
+          messages: recoverInterruptedReplies(c.messages),
+          documents: Array.isArray(c.documents) ? c.documents : [],
+        }));
     }
   } catch { /* ignore corrupt state */ }
 }
@@ -638,7 +650,7 @@ function setStatus(state, text) {
 function syncRegenerateControls() {
   const messages = active()?.messages || [];
   const latest = messages.at(-1);
-  const retry = !streaming && latest?.role === "assistant" && messages.at(-2)?.role === "user"
+  const retry = !streaming && !documentSendBlock(active()) && latest?.role === "assistant" && messages.at(-2)?.role === "user"
     ? latest.id : null;
   for (const button of el.messages.querySelectorAll('[data-action="regenerate"]')) {
     button.hidden = button.closest(".msg")?.dataset.id !== retry;
@@ -655,10 +667,27 @@ function setStreamingUI(isStreaming) {
   updateComposerState();
 }
 
+function documentSendBlock(conv) {
+  if (pendingUploads.has(conv?.id)) return "Finishing document uploads before sending.";
+  const excess = (conv?.documents?.length || 0) - maxChatDocuments;
+  return excess > 0
+    ? `Remove ${excess} attachment${excess === 1 ? "" : "s"} to send (limit: ${maxChatDocuments}).`
+    : "";
+}
+
 function updateComposerState() {
+  const conv = active();
   const hasText = el.input.value.trim().length > 0;
-  el.sendBtn.disabled = !hasText || !!streaming || !ready;
-  if (health.status === "error") el.hint.textContent = "The model failed to load — see Settings.";
+  const block = documentSendBlock(conv);
+  el.contextNotice.hidden = !hasLimitedChatHistory(conv?.messages || [], maxChatMessages);
+  const full = (conv?.documents?.length || 0) >= maxChatDocuments;
+  el.attachBtn.disabled = full || pendingUploads.has(conv?.id);
+  el.attachBtn.title = full ? `This chat has reached its ${maxChatDocuments}-attachment limit` : "Attach a document";
+  el.sendBtn.disabled = !hasText || !!streaming || !ready || !!block;
+  el.hint.toggleAttribute("data-attachment-notice", !!block || full);
+  if (block) el.hint.textContent = block;
+  else if (full) el.hint.textContent = `Remove an attachment to add another (limit: ${maxChatDocuments}).`;
+  else if (health.status === "error") el.hint.textContent = "The model failed to load — see Settings.";
   else if (!ready) el.hint.textContent = "Loading the model — this takes a few seconds.";
   else el.hint.textContent = "Enter to send · Shift + Enter for a new line";
 }
@@ -676,6 +705,11 @@ async function send(rawText) {
     return;
   }
 
+  const block = documentSendBlock(active());
+  if (block) {
+    toast(block);
+    return;
+  }
   const conv = ensureConversation();
   composerDrafts.delete(conv.id);
   conv.messages.push({ id: uid(), role: "user", content });
@@ -694,13 +728,8 @@ async function send(rawText) {
 }
 
 async function streamReply(conv) {
-  if (conv.documents?.length && !conv.usedDocuments) {
-    conv.usedDocuments = true;
-    saveConversations({ immediate: true });
-  }
-  const history = conv.messages
-    .filter((m) => m.role === "user" || (m.role === "assistant" && m.content && !m.error))
-    .map((m) => ({ role: m.role, content: m.content }));
+  if (conv.documents?.length) conv.usedDocuments = true;
+  const history = chatRequestHistory(conv.messages, maxChatMessages);
 
   const assistant = {
     id: uid(),
@@ -711,8 +740,11 @@ async function streamReply(conv) {
     sources: null,
     stats: null,
     error: null,
+    pending: true,
   };
   conv.messages.push(assistant);
+  // Save the prompt, pending reply and document privacy marker before any request.
+  saveConversations({ immediate: true });
   const root = messageEl(assistant);
   el.messages.appendChild(root);
   paintAssistant(root, assistant, true);
@@ -825,6 +857,7 @@ async function streamReply(conv) {
     }
   } finally {
     if (pendingPaint) clearTimeout(pendingPaint);
+    assistant.pending = false;
     streaming = null;
     if (serverError && !assistant.stats?.cancelled) assistant.error = serverError;
     if (!assistant.error && !assistant.stats?.cancelled && assistant.stats?.finish_reason !== "length" && !assistant.content && !assistant.tools.length && !assistant.reasoning) {
@@ -842,32 +875,6 @@ async function streamReply(conv) {
   }
 }
 
-async function readSSE(body, onEvent) {
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let split;
-    while ((split = buffer.indexOf("\n\n")) >= 0) {
-      const chunk = buffer.slice(0, split);
-      buffer = buffer.slice(split + 2);
-      let event = "message";
-      let data = "";
-      for (const line of chunk.split("\n")) {
-        if (line.startsWith("event:")) event = line.slice(6).trim();
-        else if (line.startsWith("data:")) data += line.slice(5).trim();
-      }
-      if (!data) continue;
-      try {
-        onEvent(event, JSON.parse(data));
-      } catch { /* ignore malformed frames */ }
-    }
-  }
-}
-
 function stopGeneration() {
   if (streaming) streaming.controller.abort();
 }
@@ -877,6 +884,7 @@ function regenerate(messageId) {
   const conv = active();
   const latest = conv?.messages.at(-1);
   if (!latest || latest.id !== messageId || latest.role !== "assistant" || conv.messages.at(-2)?.role !== "user") return;
+  if (documentSendBlock(conv)) return;
   if (!ready) {
     toast("The local model isn’t ready. Try again once it loads.");
     return;
@@ -1083,6 +1091,8 @@ function renderDocChips() {
     $("button", chip).dataset.docRemove = id;
     el.docChips.appendChild(chip);
   }
+  updateComposerState();
+  syncRegenerateControls();
 }
 
 function renderDocumentList() {
@@ -1124,31 +1134,53 @@ async function fetchDocuments() {
 }
 
 async function uploadFiles(fileList) {
-  const files = Array.from(fileList || []).slice(0, 5);
-  if (!files.length) return;
+  const chosen = Array.from(fileList || []);
+  if (!chosen.length) return;
   const conv = ensureConversation();
-  for (const file of files) {
-    const form = new FormData();
-    form.append("file", file);
-    try {
-      const response = await fetch("/api/documents", { method: "POST", body: form });
-      if (!response.ok) {
-        const detail = await response.text().catch(() => "");
-        throw new Error(detail.slice(0, 160) || `HTTP ${response.status}`);
-      }
-      const doc = await response.json();
-      documents = [doc, ...documents.filter((item) => item.id !== doc.id)];
-      if (!conv.documents.includes(doc.id)) conv.documents.push(doc.id);
-      saveConversations();
-      renderSidebar();
-      toast(`Attached ${doc.name}`);
-    } catch (error) {
-      toast(`Could not attach ${file.name}: ${error.message}`, 5000);
-    }
+  if (pendingUploads.has(conv.id)) {
+    el.fileInput.value = "";
+    toast("Wait for the current attachments to finish.");
+    return;
   }
-  el.fileInput.value = "";
-  renderDocumentList();
-  renderDocChips();
+  const available = Math.max(0, maxChatDocuments - conv.documents.length);
+  const files = chosen.slice(0, Math.min(MAX_UPLOAD_BATCH, available));
+  pendingUploads.add(conv.id);
+  updateComposerState();
+  syncRegenerateControls();
+  try {
+    for (const file of files) {
+      if (!conversations.includes(conv)) break;
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        const response = await fetch("/api/documents", { method: "POST", body: form });
+        if (!response.ok) {
+          const detail = await response.text().catch(() => "");
+          throw new Error(detail.slice(0, 160) || `HTTP ${response.status}`);
+        }
+        const doc = await response.json();
+        documents = [doc, ...documents.filter((item) => item.id !== doc.id)];
+        if (!conv.documents.includes(doc.id)) conv.documents.push(doc.id);
+        saveConversations();
+        renderSidebar();
+        toast(`Attached ${doc.name}`);
+      } catch (error) {
+        toast(`Could not attach ${file.name}: ${error.message}`, 5000);
+      }
+    }
+    const skipped = chosen.length - files.length;
+    if (skipped) {
+      const reason = available <= MAX_UPLOAD_BATCH
+        ? `This chat allows up to ${maxChatDocuments} attachments.`
+        : `Choose up to ${MAX_UPLOAD_BATCH} files at a time.`;
+      toast(`${skipped} file${skipped === 1 ? "" : "s"} not attached. ${reason}`, 5000);
+    }
+  } finally {
+    pendingUploads.delete(conv.id);
+    el.fileInput.value = "";
+    renderDocumentList();
+    renderDocChips();
+  }
 }
 
 async function deleteDocument(button) {
@@ -1428,6 +1460,15 @@ async function loadConfig() {
   try {
     const response = await fetch("/api/config");
     const config = await response.json();
+    if (Number.isSafeInteger(config.max_chat_messages) && config.max_chat_messages > 0) {
+      maxChatMessages = config.max_chat_messages;
+      updateComposerState();
+    }
+    if (Number.isSafeInteger(config.max_chat_documents) && config.max_chat_documents > 0) {
+      maxChatDocuments = config.max_chat_documents;
+      updateComposerState();
+      syncRegenerateControls();
+    }
     presets = config.presets || [];
     defaultSystem = config.default_system || "";
     if (Array.isArray(config.models)) models = config.models;

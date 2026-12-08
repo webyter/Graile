@@ -44,7 +44,9 @@ reloading the tab. The last successful save remains intact if a later save
 fails. If another tab has already changed saved chat history, Graile warns
 that this tab cannot save over it. Export unsaved chats before reloading.
 Unsent drafts are kept separately per chat in the open tab and are
-not saved across page reloads. Indexed document text and vectors are stored
+not saved across page reloads. For long chats, Graile sends only the latest messages that fit the server’s
+request limit. Earlier messages stay in your chat and in Markdown exports.
+Indexed document text and vectors are stored
 in local SQLite.
 Bootstrap and model downloads require an internet connection. Normal chat
 uses a local model. New browser profiles start with Chat Tools and Web enabled;
@@ -54,6 +56,12 @@ is local, but with Tools and Web enabled Graile can send search queries or reque
 public pages online. Click the Web status to open Settings and turn Web off, or
 set `GRAILE_ALLOW_WEB=0` at launch to disable web tools on the server.
 Do not expose this unauthenticated server to the internet.
+
+A chat can have up to 20 attachments. Graile skips excess files before
+uploading them and lets you recover an older over-limit chat by removing
+attachment chips, without deleting the indexed documents or losing the draft.
+Sending waits for pending attachments so the prompt is not sent as a web chat
+while files are still being added.
 
 If the local index cannot find a saved attachment, its composer chip still
 lets you remove it from the chat. A chat that has already used a document
@@ -83,7 +91,11 @@ Graile on when to use a tool, how to cite sources and when to ask a follow-up.
   lookup. Only the search term goes to DuckDuckGo; Wikipedia search is a labeled,
   limited fallback. After an ambiguous artist search, a clarification naming the
   artist and two quoted tracks can check a track list. Don't put private
-  information in search queries. With Web on, if Graile starts by saying it
+  information in search queries. With Web on, “Can you check that online?”
+  reuses a topic only if it can identify a single short public-fact question
+  immediately before the last reply. Otherwise it asks you to name the topic.
+  It never sends the previous reply or older messages to the search provider.
+  If Graile starts by saying it
   doesn't know the answer to a short fact question, it tries one lookup using
   just the topic. Clear answers, refusals, attached documents and private-looking
   queries don't trigger this fallback. Direct questions about a supported central
@@ -92,9 +104,21 @@ Graile on when to use a tool, how to cite sources and when to ask a follow-up.
   trigger one lookup without “search online.” For dated
   rate questions, the search uses the requested and preceding months to find
   evidence while the reply still answers against the exact requested date.
+  Straightforward questions about UK annual headline or core CPI (for a named month
+  or the latest release) look up the official ONS bulletin directly and cite the
+  dated page. If its annual CPI figure cannot be verified, Graile says so.
+  Dated US federal funds target range questions can use the official FOMC
+  statement for that meeting date. The answer separates the target range from
+  other interest rates and does not guess when there is no matching statement.
+  Ghana real GDP year-over-year questions for a named or latest published
+  quarter use the latest data summary listed by the Bank of Ghana, citing
+  the table page. Quarters missing from that report are not guessed.
   Present-time questions use the local clock; event dates do not. If these
   automatic searches only return Wikipedia fallback links, Graile labels them
-  as background rather than using them to guess a precise answer.
+  as background rather than using them to guess a precise answer. An explicit
+  sentence such as “Cite NASA.” or “Cite ONS.” limits answers to excerpts from
+  that recognized publisher; Graile reports when it finds none. It does not
+  verify that every claim a matching excerpt contains is true.
 - A citation note flags certain years, full dates and exact rates not found in
   the cited excerpts. It treats formats like 5.40 per cent and 5.4% as equivalent;
   it checks the excerpt text, not whether the source proves the claim.

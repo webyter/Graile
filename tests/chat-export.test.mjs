@@ -29,3 +29,24 @@ test("export warns when a cited excerpt does not show the stated year", () => {
   assert.match(md, /2027 does not appear in the cited excerpts \(W1\)/);
   assert.doesNotMatch(md, /2026 does not appear/);
 });
+
+test("marks unfinished replies even without text, without copying raw errors", () => {
+  const md = conversationMarkdown({ title: "Interrupted", messages: [
+    { role: "user", content: "First question" },
+    { role: "assistant", content: "", pending: true },
+    { role: "user", content: "Second question" },
+    { role: "assistant", content: "", error: "private/debug/path" },
+    { role: "user", content: "Third question" },
+    { role: "assistant", content: "Partial text", error: "private/debug/path" },
+    { role: "assistant", content: "Stopped draft", stats: { cancelled: true } },
+    { role: "assistant", content: "Cut-off draft", stats: { finish_reason: "length" } },
+    { role: "assistant", content: "Complete reply", stats: { finish_reason: "stop" } },
+  ] }, "fixture");
+  assert.match(md, /First question[\s\S]*Reply status:\*\* In progress when exported/);
+  assert.match(md, /Second question[\s\S]*Reply status:\*\* Did not finish/);
+  assert.match(md, /Did not finish\.\n\nPartial text/);
+  assert.match(md, /Stopped before completion\.\n\nStopped draft/);
+  assert.match(md, /Reached the reply length limit\.\n\nCut-off draft/);
+  assert.match(md, /## Graile\n\nComplete reply/);
+  assert.doesNotMatch(md, /private\/debug\/path/);
+});

@@ -7,13 +7,24 @@ function markdownLabel(value) {
     .replace(/[\\`*_\[\]<>!&#~]/g, "\\$&");
 }
 
+function replyStatus(message) {
+  if (message.pending === true) return "In progress when exported.";
+  if (message.error) return "Did not finish.";
+  if (message.stats?.cancelled) return "Stopped before completion.";
+  if (message.stats?.finish_reason === "length") return "Reached the reply length limit.";
+  return "";
+}
+
 export function conversationMarkdown(conversation, exportedAt = new Date().toLocaleString()) {
   const lines = [`# ${markdownLabel(conversation.title)}`, "", `_Exported from Graile on ${exportedAt}_`, ""];
   for (const message of conversation.messages) {
-    if (!message.content) continue;
     const assistant = message.role === "assistant";
-    lines.push(assistant ? "## Graile" : "## You", "", message.content, "");
-    if (!assistant) continue;
+    const status = assistant ? replyStatus(message) : "";
+    if (!message.content && !status) continue;
+    lines.push(assistant ? "## Graile" : "## You", "");
+    if (status) lines.push(`**Reply status:** ${status}`, "");
+    if (message.content) lines.push(message.content, "");
+    if (!assistant || !message.content) continue;
     const warnings = citationWarnings(message.content, message.webSources);
     if (warnings.length) lines.push(`**Citation check:** ${warnings.join(" ")}`, "");
     if (message.sources?.length) {

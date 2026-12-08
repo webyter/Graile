@@ -163,6 +163,7 @@ try:
                     page.get_by_role("menuitem", name="Export as Markdown").click()
                 exported_text = Path(exported.value.path()).read_text()
                 assert cited_reply in exported_text
+                assert "**Reply status:** Reached the reply length limit." in exported_text
                 assert "- W1: [Official Python docs](<https://docs.python.org/3/>)" in exported_text
                 assert "Blocked link" not in exported_text and "javascript:" not in exported_text
                 assert "2027 does not appear in the cited excerpts (W1)." in exported_text
@@ -182,6 +183,13 @@ try:
                 alert = page.get_by_role("alert")
                 alert.get_by_text("Shorten the prompt", exact=False).wait_for(timeout=3000)
                 assert "raw fallback response" not in alert.inner_text()
+                page.get_by_role("button", name="Chat actions").click()
+                with page.expect_download(timeout=5000) as failed_export:
+                    page.get_by_role("menuitem", name="Export as Markdown").click()
+                failed_text = Path(failed_export.value.path()).read_text()
+                assert "An oversized request" in failed_text
+                assert "**Reply status:** Did not finish." in failed_text
+                assert "raw fallback response" not in failed_text
                 edit = alert.get_by_role("button", name="Edit prompt")
                 prompt.fill("an unsent new draft")
                 edit.click()
@@ -198,7 +206,10 @@ try:
                 captured = []
                 def mock_retry(route):
                     captured.extend(route.request.post_data_json["messages"])
-                    body = 'event: delta\ndata: {"text":"Retried successfully."}\n\nevent: done\ndata: {}\n\n'
+                    body = (
+                        'event: delta\r\ndata: {\r\ndata: "text":"Retried successfully."}\r\n\r\n'
+                        'event: done\r\ndata: {}\r\n\r\n'
+                    )
                     route.fulfill(content_type="text/event-stream", body=body)
                 page.route("**/api/chat", mock_retry)
                 # Even an old reference or a programmatic click must not truncate history.
@@ -483,6 +494,172 @@ try:
         assert not errors, errors
         page.close()
         print("Missing attachment removable; previously used documents keep chats offline")
+        # A nearly full chat must reject overflow before uploading the files.
+        page = browser.new_page(viewport={"width": 390, "height": 800})
+        page.route("**/api/*", lambda route: route.fulfill(json=fixtures.get(route.request.url.split("/")[-1], {})))
+        uploads = []
+        held_uploads = []
+        hold_upload = False
+        requests.clear()
+        def mock_attachment_upload(route):
+            if hold_upload:
+                held_uploads.append(route)
+                return
+            uploads.append(route.request.post_data)
+            route.fulfill(json={"id": f"new-{len(uploads)}", "name": f"File {len(uploads)}", "chunks": 1})
+        page.route("**/api/documents", lambda route: mock_attachment_upload(route)
+                   if route.request.method == "POST" else route.fulfill(json={"documents": []}))
+        page.route("**/api/chat", mock_recovered_chat)
+        page.goto(url)
+        def seed_attachment_count(count):
+            page.evaluate("""count => localStorage.setItem('graile.conversations.v1', JSON.stringify([{
+              id: 'full-chat', title: 'Full chat', updatedAt: Date.now(),
+              messages: [{role: 'user', content: 'My documents'}], usedDocuments: true,
+              documents: Array.from({length: count}, (_, i) => 'fixture-' + i)
+            }]))""", count)
+            page.reload()
+            page.locator("#web-notice").get_by_text("Web off · Document chat", exact=True).wait_for(timeout=3000)
+        seed_attachment_count(19)
+        file_input = page.locator('input[type="file"]')
+        file_input.set_input_files([
+            {"name": f"file-{i}.txt", "mimeType": "text/plain", "buffer": b"Sample"}
+            for i in range(3)
+        ])
+        page.wait_for_function("""() => document.querySelector('input[type=file]').value === ''""", timeout=3000)
+        assert len(uploads) == 1, f"Expected one upload; got {len(uploads)}"
+        assert page.locator("#doc-chips .doc-chip").count() == 20
+        page.get_by_role("status").get_by_text("2 files not attached", exact=False).wait_for(timeout=3000)
+        page.locator("#input").fill("Check the full chat")
+        page.locator("#input").press("Enter")
+        page.get_by_text("Recovered chat reply.", exact=True).wait_for(timeout=3000)
+        assert len(requests[-1]["documents"]) == 20 and requests[-1]["web"] is False
+        # Recover chats saved by previous versions without deleting files or drafts.
+        seed_attachment_count(21)
+        page.locator("#input").fill("Keep this draft")
+        page.locator("#input").press("Enter")
+        assert len(requests) == 1
+        assert page.locator("#input").input_value() == "Keep this draft"
+        page.locator("#composer-hint").get_by_text("Remove 1 attachment", exact=False).wait_for(timeout=3000)
+        page.locator("#doc-chips [data-doc-remove]").first.click()
+        page.locator("#input").press("Enter")
+        page.get_by_text("Recovered chat reply.", exact=True).wait_for(timeout=3000)
+        assert len(requests) == 2 and len(requests[-1]["documents"]) == 20 and requests[-1]["web"] is False
+        # Before an upload finishes, Enter must not send a document prompt as Web chat.
+        page.evaluate("localStorage.removeItem('graile.conversations.v1')")
+        page.reload()
+        page.locator("#web-notice").get_by_text("Web on · Queries may be sent online", exact=True).wait_for(timeout=3000)
+        hold_upload = True
+        file_input.set_input_files({"name": "private.txt", "mimeType": "text/plain", "buffer": b"Local sample"})
+        page.locator("#composer-hint").get_by_text("Finishing document uploads", exact=False).wait_for(timeout=3000)
+        page.locator("#input").fill("Summarize the attached file")
+        page.locator("#input").press("Enter")
+        assert len(requests) == 2 and len(uploads) == 1, (requests, len(uploads), page.locator("#composer-hint").inner_text())
+        assert page.locator("#input").input_value() == "Summarize the attached file"
+        assert len(held_uploads) == 1
+        hold_upload = False
+        mock_attachment_upload(held_uploads.pop())
+        page.locator("#web-notice").get_by_text("Web off · Document chat", exact=True).wait_for(timeout=3000)
+        page.locator("#input").press("Enter")
+        page.get_by_text("Recovered chat reply.", exact=True).wait_for(timeout=3000)
+        assert requests[-1]["documents"] == ["new-2"] and requests[-1]["web"] is False
+        page.close()
+        print("Attachment limit, overflow recovery and offline sends after upload passed")
+        # Long chats must remain complete locally while sending a bounded recent window.
+        page = browser.new_page(viewport={"width": 390, "height": 800}, accept_downloads=True)
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route("**/api/*", lambda route: route.fulfill(json=fixtures.get(route.request.url.split("/")[-1], {})))
+        long_requests = []
+        request_limit = 200
+        def mock_long_chat(route):
+            request = route.request.post_data_json
+            long_requests.append(request)
+            if len(request["messages"]) > request_limit:
+                route.fulfill(status=422, json={"detail": [{
+                    "type": "too_long", "loc": ["body", "messages"],
+                    "msg": f"List should have at most {request_limit} items"}]})
+            else:
+                route.fulfill(content_type="text/event-stream", body=(
+                    'event: delta\ndata: {"text":"Long chat still works."}\n\nevent: done\ndata: {}\n\n'
+                ))
+        page.route("**/api/chat", mock_long_chat)
+        page.route("**/api/config", lambda route: route.fulfill(json={
+            "default_system": "", "presets": [], "max_chat_messages": request_limit
+        }))
+        page.goto(url)
+        page.evaluate("""() => localStorage.setItem('graile.conversations.v1', JSON.stringify([{
+          id: 'long-history', title: 'Long history', updatedAt: Date.now(), usedDocuments: true,
+          documents: [], messages: Array.from({length: 200}, (_, i) => ({
+            id: 'history-' + i, role: (i % 2 === 0 ? 'user' : 'assistant'), content: 'History entry ' + i
+          }))
+        }]))""")
+        page.reload()
+        page.get_by_text("History entry 0", exact=True).wait_for(timeout=3000)
+        page.locator("#input").fill("Follow up after 200 messages")
+        page.locator("#send-btn").click(timeout=3000)
+        page.wait_for_function("document.querySelectorAll('.msg.assistant').length === 101", timeout=3000)
+        assert len(long_requests) == 1 and len(long_requests[0]["messages"]) == 199, [len(r["messages"]) for r in long_requests]
+        page.get_by_text("Long chat still works.", exact=True).wait_for(timeout=3000)
+        assert long_requests[0]["messages"][0] == {"role": "user", "content": "History entry 2"}
+        assert long_requests[0]["messages"][-1] == {"role": "user", "content": "Follow up after 200 messages"}
+        assert long_requests[0]["web"] is False
+        page.locator("#context-notice").get_by_text("Older messages stay saved", exact=False).wait_for(timeout=3000)
+        page.locator("#more-btn").click()
+        with page.expect_download(timeout=5000) as downloaded:
+            page.locator('[data-menu="export"]').click()
+        exported = Path(downloaded.value.path()).read_text()
+        assert all(line in exported for line in ("History entry 0", "Follow up after 200 messages", "Long chat still works."))
+        page.wait_for_function("""() => JSON.parse(localStorage.getItem('graile.conversations.v1'))[0]
+            .messages.length === 202""", timeout=3000)
+        request_limit = 6
+        page.reload()
+        page.get_by_text("History entry 0", exact=True).wait_for(timeout=3000)
+        page.locator("#input").fill("Use the smaller configured window")
+        page.locator("#send-btn").click(timeout=3000)
+        page.wait_for_function("document.querySelectorAll('.msg.assistant').length === 102", timeout=3000)
+        assert len(long_requests) == 2 and len(long_requests[1]["messages"]) == 5
+        assert long_requests[1]["messages"][0] == {"role": "user", "content": "History entry 198"}
+        assert long_requests[1]["messages"][-1]["content"] == "Use the smaller configured window"
+        assert not errors, errors
+        page.close()
+        print("Long chats send only recent context; full saved history and exports are intact")
+        # Closing a tab mid-reply must preserve the prompt and a clear retry path.
+        context = browser.new_context(viewport={"width": 390, "height": 800})
+        context.route("**/api/*", lambda route: route.fulfill(json=fixtures.get(route.request.url.split("/")[-1], {})))
+        pending_chats = []
+        page = context.new_page()
+        held_requests = []
+        page.route("**/api/chat", lambda route: held_requests.append(route))
+        page.goto(url)
+        page.locator("#input").fill("Keep this prompt if I close the tab")
+        page.locator("#send-btn").click(timeout=3000)
+        page.wait_for_function("""() => JSON.parse(localStorage.getItem('graile.conversations.v1') || '[]')
+            .some(chat => chat.messages.some(m => m.role === 'assistant'))""", timeout=3000)
+        assert len(held_requests) == 1, "The first request should still be pending"
+        page.close()
+
+        def finish_reply(route):
+            pending_chats.append(route.request.post_data_json)
+            route.fulfill(content_type="text/event-stream", body=(
+                'event: delta\ndata: {"text":"Recovered after reopening."}\n\nevent: done\ndata: {}\n\n'))
+        context.route("**/api/chat", finish_reply)
+        page = context.new_page()
+        page.goto(url)
+        page.locator(".msg.user").get_by_text("Keep this prompt if I close the tab", exact=True).wait_for(timeout=3000)
+        assert not pending_chats, "Reopening must not auto-send"
+        page.get_by_role("alert").get_by_text("The previous reply was interrupted", exact=False).wait_for(timeout=3000)
+        page.get_by_role("button", name="Regenerate reply").click(timeout=3000)
+        page.get_by_text("Recovered after reopening.", exact=True).wait_for(timeout=3000)
+        assert len(pending_chats) == 1
+        assert pending_chats[-1]["messages"] == [{"role": "user", "content": "Keep this prompt if I close the tab"}]
+        page.wait_for_function("""() => JSON.parse(localStorage.getItem('graile.conversations.v1'))[0]
+            .messages.at(-1).content === 'Recovered after reopening.'""", timeout=3000)
+        page.reload()
+        page.get_by_text("Recovered after reopening.", exact=True).wait_for(timeout=3000)
+        assert not page.get_by_role("alert").get_by_text("The previous reply was interrupted", exact=False).count()
+        assert len(pending_chats) == 1
+        context.close()
+        print("Interrupted reply can be recovered after reopening without an automatic request")
         browser.close()
 finally:
     server.shutdown()

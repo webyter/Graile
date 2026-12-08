@@ -52,8 +52,12 @@ class Message(BaseModel):
         return value
 
 
+MAX_CHAT_DOCUMENTS = 20
+MAX_CHAT_MESSAGES = 200
+
+
 class ChatRequest(BaseModel):
-    messages: list[Message] = Field(min_length=1, max_length=200)
+    messages: list[Message] = Field(min_length=1, max_length=MAX_CHAT_MESSAGES)
     system: str | None = Field(default=None, max_length=4_000)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
@@ -65,7 +69,7 @@ class ChatRequest(BaseModel):
     thinking: bool = False
     tools: bool = True
     web: bool = True
-    documents: list[str] = Field(default_factory=list, max_length=20)
+    documents: list[str] = Field(default_factory=list, max_length=MAX_CHAT_DOCUMENTS)
 
     @field_validator("messages")
     @classmethod
@@ -131,6 +135,8 @@ def create_app(engine=None, settings: Settings | None = None) -> FastAPI:
     async def app_config():
         return {
             "default_system": SYSTEM_PROMPT,
+            "max_chat_documents": MAX_CHAT_DOCUMENTS,
+            "max_chat_messages": MAX_CHAT_MESSAGES,
             "max_new_tokens": min(4096, output_limit(config.ctx)),
             "samplers": {
                 "temperature": 0.7,

@@ -89,6 +89,29 @@ def test_config_exposes_presets(client):
     assert {preset["id"] for preset in body["presets"]} >= {"assistant", "tutor"}
 
 
+def test_chat_enforces_history_limit_advertised_in_config(client):
+    limit = client.get("/api/config").json()["max_chat_messages"]
+    assert limit == 200
+    messages = [{"role": "user", "content": f"message {i}"} for i in range(limit + 1)]
+    response = client.post("/api/chat", json={"messages": messages})
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "messages"]
+    response = client.post("/api/chat", json={"messages": messages[:limit], "web": False})
+    assert response.status_code == 200
+    assert any(event == "done" for event, _ in parse_sse(response.text))
+
+
+def test_chat_enforces_document_limit_advertised_in_config(client):
+    limit = client.get("/api/config").json()["max_chat_documents"]
+    assert limit == 20
+    response = client.post("/api/chat", json={
+        "messages": [{"role": "user", "content": "Hi"}],
+        "documents": [str(i) for i in range(limit + 1)],
+    })
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "documents"]
+
+
 def test_chat_streams_deltas_and_stats(client):
     response = client.post(
         "/api/chat",

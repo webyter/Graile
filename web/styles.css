@@ -671,6 +671,7 @@ button { cursor: pointer; }
   display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px;
   padding: 8px 5px 0; font-size: 10.5px; color: var(--muted);
 }
+.context-notice { flex-basis: 100%; }
 #composer-stats { font-variant-numeric: tabular-nums; margin-inline-start: auto; }
 .web-notice {
   color: inherit; font: inherit; text-align: start; text-decoration: underline;
@@ -848,7 +849,8 @@ input[type="range"]::-moz-range-thumb {
   .welcome h2 { font-size: clamp(26px, 7vw, 32px); letter-spacing: -0.038em; }
   .welcome h2 br.wide-only { display: inline; }
   .msg.user { max-width: 94%; }
-  .composer-meta #composer-hint { display: none; }
+  .composer-meta #composer-hint:not([data-attachment-notice]) { display: none; }
+  .composer-meta #composer-hint[data-attachment-notice] { flex-basis: 100%; }
   .modal { padding: 0; align-items: flex-end; }
   .modal-card {
     max-height: 92dvh;
